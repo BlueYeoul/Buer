@@ -272,8 +272,10 @@ impl Tool for TypeText {
     fn run(&self, args: &Value, _: &Cx) -> Result<ToolOutput> {
         let cap = last()?;
         let pid = cap.pid.map(|p| p.to_string());
+        let mut at = None;
         if args.get("element").is_some() {
             let (_, x, y, _) = target(args)?;
+            at = Some((x, y));
             let (xs, ys) = (format!("{x:.1}"), format!("{y:.1}"));
             let mut a = vec!["click", "--x", &xs, "--y", &ys];
             if let Some(p) = &pid {
@@ -288,11 +290,20 @@ impl Tool for TypeText {
             a.extend(["--pid", p]);
         }
         helper(&a)?;
+        std::thread::sleep(Duration::from_millis(150));
+        // read the field back so a lost keystroke or wrong focus is visible immediately
+        let mut check = String::new();
+        if let (Some((x, y)), Some(p)) = (at, &pid) {
+            if let Ok(v) = helper(&["value", "--pid", p, "--x", &format!("{x:.1}"), "--y", &format!("{y:.1}")]) {
+                let got = v["value"].as_str().unwrap_or("");
+                check = if got.contains(text) { " Field now contains the text.".into() } else { format!(" WARNING: the field now reads {:?}, not the typed text — click the field and type again.", clip(got, 200)) };
+            }
+        }
         if arg_bool(args, "enter").unwrap_or(false) {
             helper(&["key", "--combo", "return"])?;
         }
-        std::thread::sleep(Duration::from_millis(250));
-        Ok(ToolOutput::text(format!("Typed {} characters{}.", text.chars().count(), if arg_bool(args, "enter").unwrap_or(false) { " and pressed Return" } else { "" })))
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(ToolOutput::text(format!("Typed {} characters{}.{check}", text.chars().count(), if arg_bool(args, "enter").unwrap_or(false) { " and pressed Return" } else { "" })))
     }
 }
 

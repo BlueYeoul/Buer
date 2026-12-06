@@ -359,6 +359,15 @@ fn cmd_daemon(cfg: Config) -> Result<()> {
     }
 }
 
+/// True when daemon.pid names a live process (a killed daemon leaves a stale file).
+fn daemon_running(cfg: &Config) -> bool {
+    std::fs::read_to_string(cfg.home.join("daemon.pid"))
+        .ok()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .map(|pid| std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false))
+        .unwrap_or(false)
+}
+
 fn cmd_cron(cfg: Config, args: &[String]) -> Result<()> {
     let store = Store::new(&cfg.home);
     let p = positionals(args);
@@ -377,7 +386,7 @@ fn cmd_cron(cfg: Config, args: &[String]) -> Result<()> {
             let (Some(name), Some(sched), Some(prompt)) = (p.get(1), p.get(2), p.get(3)) else { bail!("usage: buer cron add NAME \"SCHEDULE\" \"PROMPT\" [--speak]") };
             let j = store.add(name, sched, prompt, has(args, "--speak"), Some(cwd_from(args)?))?;
             println!("added {} — next run {}", j.id, j.next_run.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default());
-            if !cfg.home.join("daemon.pid").exists() {
+            if !daemon_running(&cfg) {
                 println!("note: start `buer daemon` so scheduled jobs run");
             }
         }
@@ -450,7 +459,7 @@ fn cmd_doctor(cfg: Config) -> Result<()> {
     println!("tts         {} {}", cfg.voice.tts_dir.display(), ok(cfg.voice.tts_dir.join("onnx/vector_estimator.onnx").exists()));
     println!("stt         {} {}", cfg.voice.whisper_dir.display(), ok(cfg.voice.whisper_dir.join("model.safetensors").exists()));
     println!("excel       {}", if std::path::Path::new("/Applications/Microsoft Excel.app").exists() { "Microsoft Excel (xlsx_recalc available)" } else { "not installed (formulas are not recalculated)" });
-    println!("daemon      {}", if cfg.home.join("daemon.pid").exists() { "pid file present" } else { "not running (`buer daemon`)" });
+    println!("daemon      {}", if daemon_running(&cfg) { "running" } else { "not running (`buer daemon`)" });
     Ok(())
 }
 

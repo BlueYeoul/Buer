@@ -53,12 +53,12 @@ func findApp(_ name: String) -> NSRunningApplication? {
 }
 
 func activate(pid: Int32) {
-    if let app = NSRunningApplication(processIdentifier: pid) {
-        app.activate(options: [.activateAllWindows])
-        for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            usleep(25_000)
-        }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid, let app = NSRunningApplication(processIdentifier: pid) else { return }
+    app.activate(options: [.activateAllWindows])
+    for _ in 0..<40 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+        usleep(25_000)
     }
+    usleep(150_000) // let the window finish becoming key before input arrives
 }
 
 // MARK: accessibility
@@ -405,6 +405,16 @@ func run() throws {
         }
         if how == "click" { click(p, right: false, count: 1) }
         emit(["ok": true, "method": how])
+    case "value":
+        // AX value of the element at a screen point (to confirm typed text)
+        let pid = Int32(try need("pid")) ?? 0
+        var el: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(num("x") ?? 0), Float(num("y") ?? 0), &el) == .success, let el else {
+            throw Failure(message: "no element at that point")
+        }
+        var v = ""
+        if let x = attr(el, kAXValueAttribute) { v = (x as? String) ?? ((x as? NSNumber)?.stringValue ?? "") }
+        emit(["value": v, "role": attr(el, kAXRoleAttribute) as? String ?? "", "focused": (attr(el, kAXFocusedAttribute) as? Bool) ?? false])
     case "type":
         if let pid = opt("pid").flatMap(Int32.init) { activate(pid: pid) }
         typeText(try need("text"))
