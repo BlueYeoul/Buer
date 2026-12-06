@@ -1,0 +1,12 @@
+[package]
+name = "buer-kernels"
+description = "Hand-written NEON compute kernels (C/C++) with safe Rust wrappers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rayon.workspace = true
+
+[build-dependencies]
+cc = "1"

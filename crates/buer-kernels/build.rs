@@ -1,0 +1,19 @@
+fn main() {
+    println!("cargo:rerun-if-changed=csrc");
+    cc::Build::new()
+        .file("csrc/gemm.c")
+        .flag("-O3")
+        .flag("-mcpu=native")
+        .flag("-ffp-contract=fast")
+        .warnings(true)
+        .compile("buer_gemm");
+    cc::Build::new()
+        .cpp(true)
+        .file("csrc/ops.cpp")
+        .flag("-O3")
+        .flag("-mcpu=native")
+        .flag("-std=c++17")
+        .flag("-fno-exceptions")
+        .warnings(true)
+        .compile("buer_ops");
+}
