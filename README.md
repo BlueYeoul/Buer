@@ -17,6 +17,7 @@ The main model is a local OpenAI-compatible server (Qwen at `http://127.0.0.1:23
 | `crates/buer-kernels` | C, C++, Rust | NEON packed SGEMM, depthwise conv, layernorm, softmax, unary math |
 | `crates/buer-onnx` | Rust | Protobuf reader and an ONNX interpreter (about 45 ops, constant folding, pre-packed weights) |
 | `crates/buer-voice` | Rust | Supertonic-3 TTS and Whisper STT built on the two crates above; WAV I/O and resampling |
+| `crates/buer-models` | Rust | Model scheduler (modeld): memory budget, leases, eviction, process and daemon backends, image jobs |
 | `crates/buer-agent` | Rust | LLM client, agent loop, subagents, compaction, cron, journal, tools |
 | `crates/buer-cli` | Rust | The `buer` command |
 | `swift/BuerMac` | Swift | `buer-mac`: windows, accessibility tree, screenshots, input, OCR, microphone |
@@ -79,6 +80,61 @@ buer discord                     # run the bot
 
 The bot needs the **Message Content** intent, which you turn on in the Developer Portal under Bot → Privileged Gateway Intents.
 
+## Models and memory
+
+`buer models` keeps every model Buer uses within one memory budget. These are the local LLM, the
+lfm vision daemon, the voice engines and image models such as Qwen-Image or Krea. The
+scheduler is modeld, and `buer daemon` runs it. You can also run it alone with
+`buer models serve`.
+
+How it behaves:
+
+- **Requests:** every model call holds a lease, and the model is loaded on demand. That
+  covers an agent turn, the lfm GUI tools, speech, transcription and image jobs. A leased
+  model is never unloaded.
+- **Making room:** to fit a new model, modeld first unloads idle models. It picks the
+  lowest `priority` first, then the least recently used. A request that still does not fit
+  waits, and on timeout it names what is holding the memory.
+- **Measured sizes:** `cost_mb` is only the estimate used before a load. Once a model is
+  loaded, its measured size counts instead. The measurement is the larger of the process
+  footprint and its resident size, so file-mapped weights (Core AI, mmap'd FP8) are counted.
+- **Idle and pressure:** models idle past `idle_secs` are unloaded. When system memory falls
+  below `reserve_gb`, idle models are unloaded until it recovers.
+- **Process cleanup:** servers run in their own process group and are stopped together
+  with their workers. If modeld restarts, it finds the servers it started before. When it
+  exits (SIGINT, SIGTERM or SIGHUP), it stops them.
+- **Image jobs:** for one-shot commands, modeld measures peak memory and warns when
+  `cost_mb` is set too low.
+- **Without modeld:** everything works as before, just unscheduled.
+
+Model types in `~/.buer/models.json`:
+
+| type | Buer starts and stops it | example |
+|---|---|---|
+| `builtin` | yes (inside modeld) | `tts`, `stt` |
+| `lfm` | yes (warm-up / `unload` RPC) | `lfm` |
+| `server` | yes (spawns `cmd`, waits for `health_url`) | an image or LLM server |
+| `external` | no: counted, never stopped | `qwen` (fastqwen, started by hand) |
+| `command` | runs once per job | `mflux-generate-qwen …` |
+
+To add an image model, take one of the two disabled templates, `qwen-image` (command)
+or `krea2` (server). Fill in the command or the server, then run `buer models enable NAME`.
+The agent then gets a `generate_image` tool.
+
+- **Commands:** `{prompt} {negative} {out} {width} {height} {steps} {seed}` in the
+  arguments are filled in for each job.
+- **Servers:** Buer posts
+  `{prompt, negative_prompt, width, height, steps, seed, out}` to `{endpoint}/generate`.
+  The server answers with `{"path": …}` or `{"image": base64 PNG}`.
+
+Qwen is set to `external` by default, so an image job can never free its memory. To let
+modeld stop Qwen when memory is needed and restart it on the next turn, run
+`buer models manage qwen`. It copies the exact command line of the running server.
+
+Measured on this machine (64 GB): TTS 1.1 GB and loads in 79 ms; STT 4.7 GB in 277 ms; lfm
+2.5 GB in 3.5 s; fastqwen 5.1 GB resident (its FP8 weights page in from the mmap).
+Unloading the voice engines took modeld from 6.1 GB to 0.4 GB.
+
 ## Performance (Apple M5 Pro)
 
 | | before | now |
@@ -109,5 +165,12 @@ The engine and agent have been verified as follows:
 - **TTS:** matches the reference SDK with identical noise (SNR 89.9 dB after the optimizations).
 - **Whisper:** matches HF transformers. Logits agree to within 5e-6, and the transcripts are identical for small (English) and large-v3-turbo (Korean).
 - **Tests:** `cargo test --release` runs the kernel, voice, agent and scripted-loop tests. One of them drives `buer discord` end to end against a fixture gateway, REST API and scripted model.
+- **Scheduler:** the `buer-models` tests cover eviction order, priorities, waiting and
+  timeouts, pinned and external models, failed loads, and memory pressure. They also check
+  that concurrent use stays within the budget. The process tests use real servers, each
+  holding N MB: start, measure, evict, crash detection, adoption, process-group stop and
+  restart recovery. The modeld test runs the socket protocol end to end, including LLM
+  leases by endpoint and image jobs through a command and a server. The ignored `live`
+  tests run against the real lfm daemon and fastqwen.
 - **Live Discord test:** `cargo test --release -p buer-cli --test discord -- --ignored` runs the same path with the real local model.
 - **Reference scripts:** the Python scripts in `tests/reference` regenerate the reference data.

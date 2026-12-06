@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 buer-agent = { path = "../buer-agent" }
 buer-voice = { path = "../buer-voice" }
+buer-models = { path = "../buer-models" }
 anyhow = "1"
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

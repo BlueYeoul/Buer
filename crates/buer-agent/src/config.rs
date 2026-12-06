@@ -155,6 +155,7 @@ impl Config {
             cfg.model.model = m;
         }
         cfg.workspace = home.join("workspace");
+        crate::models::set_home(home);
         for d in ["workspace", "memory", "journal", "inbox", "sessions", "skills"] {
             std::fs::create_dir_all(home.join(d))?;
         }

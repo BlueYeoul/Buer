@@ -153,6 +153,8 @@ impl Llm for OpenAiClient {
         if let Some(t) = self.cfg.temperature {
             body["temperature"] = json!(t);
         }
+        // Hold the model for this request (modeld, if running, may have unloaded it).
+        let _lease = crate::models::hold(&self.cfg.base_url)?;
         let mut last_err = None;
         for attempt in 0..3 {
             let mut req = self.agent.post(&self.url("/chat/completions")).set("Content-Type", "application/json");

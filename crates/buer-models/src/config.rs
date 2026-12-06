@@ -1,0 +1,241 @@
+//! `<home>/models.json`: the memory budget and the models Buer may load.
+
+use crate::backends::{which, External, Job, Lfm, Server};
+use crate::mem::{self, MB};
+use crate::sched::{Backend, Policy, Scheduler};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelsConfig {
+    /// Memory the models may use together. Default: physical memory minus `reserve_gb` minus 8 GB for apps.
+    #[serde(default)]
+    pub budget_gb: Option<f64>,
+    /// System memory the scheduler keeps free (it unloads idle models below this).
+    #[serde(default = "default_reserve")]
+    pub reserve_gb: f64,
+    pub models: Vec<ModelEntry>,
+}
+
+fn default_reserve() -> f64 {
+    4.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub name: String,
+    pub kind: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(flatten)]
+    pub policy: Policy,
+    pub backend: BackendConfig,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum BackendConfig {
+    /// An engine built into the process that runs the scheduler (Supertonic TTS, Whisper STT).
+    Builtin,
+    /// The lfm daemon (LFM3-VL / d1).
+    Lfm {
+        #[serde(default)]
+        socket: Option<PathBuf>,
+        #[serde(default = "default_warm")]
+        warm: String,
+    },
+    /// A server process Buer starts and stops.
+    Server {
+        cmd: Vec<String>,
+        health_url: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+        #[serde(default = "default_ready")]
+        ready_timeout_secs: u64,
+        /// Take over a server that is already running (started by hand).
+        #[serde(default)]
+        adopt: bool,
+    },
+    /// Something you run yourself: counted, never started or stopped.
+    External {
+        #[serde(default)]
+        health_url: Option<String>,
+        #[serde(default)]
+        process: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+    /// A command run per job ({prompt} {out} {width} {height} {steps} {seed} are filled in).
+    Command {
+        cmd: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    },
+}
+
+fn default_warm() -> String {
+    "all".into()
+}
+fn default_ready() -> u64 {
+    300
+}
+
+pub fn lfm_socket() -> PathBuf {
+    if let Some(p) = std::env::var_os("LFM_SOCKET_PATH") {
+        return PathBuf::from(p);
+    }
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let uid = std::fs::metadata(home).map(|m| m.uid()).unwrap_or(501);
+    PathBuf::from(format!("/tmp/lfmd-{uid}.sock"))
+}
+
+impl ModelsConfig {
+    /// Defaults for this machine: the local Qwen server (observed), the lfm daemon, the
+    /// built-in voice engines, and disabled templates for image models.
+    pub fn defaults(llm_base: &str) -> ModelsConfig {
+        let base = llm_base.trim_end_matches('/');
+        let p = |cost_mb, priority, idle_secs| Policy { cost_mb, priority, idle_secs, pinned: false, transient: false };
+        let job = |cost_mb| Policy { cost_mb, priority: 0, idle_secs: 0, pinned: false, transient: true };
+        ModelsConfig {
+            budget_gb: None,
+            reserve_gb: default_reserve(),
+            models: vec![
+                ModelEntry {
+                    name: "qwen".into(),
+                    kind: "llm".into(),
+                    enabled: true,
+                    note: Some("Main LLM, started by hand: Buer counts it but does not stop it. Switch with `buer models manage qwen`.".into()),
+                    policy: p(36_000, 10, 0),
+                    backend: BackendConfig::External { health_url: Some(format!("{base}/models")), process: Some("fastqwen serve".into()), endpoint: Some(base.into()) },
+                },
+                ModelEntry { name: "lfm".into(), kind: "vision".into(), enabled: true, note: None, policy: p(2_550, 2, 300), backend: BackendConfig::Lfm { socket: None, warm: "lfm3".into() } },
+                ModelEntry { name: "tts".into(), kind: "tts".into(), enabled: true, note: None, policy: p(1_150, 3, 900), backend: BackendConfig::Builtin },
+                ModelEntry { name: "stt".into(), kind: "stt".into(), enabled: true, note: None, policy: p(4_700, 3, 900), backend: BackendConfig::Builtin },
+                ModelEntry {
+                    name: "qwen-image".into(),
+                    kind: "image".into(),
+                    enabled: false,
+                    note: Some("Template for Qwen-Image through mflux (pip install mflux). Check the flags of your installed version, set cost_mb from a real run, then enable.".into()),
+                    policy: job(24_000),
+                    backend: BackendConfig::Command {
+                        cmd: ["mflux-generate-qwen", "--prompt", "{prompt}", "--output", "{out}", "--width", "{width}", "--height", "{height}", "--steps", "{steps}", "--seed", "{seed}", "-q", "8"].map(String::from).to_vec(),
+                        env: BTreeMap::new(),
+                        cwd: None,
+                    },
+                },
+                ModelEntry {
+                    name: "krea2".into(),
+                    kind: "image".into(),
+                    enabled: false,
+                    note: Some("Template for a Krea image model behind a local HTTP server. Put its start command and health URL here, then enable.".into()),
+                    policy: Policy { cost_mb: 16_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
+                    backend: BackendConfig::Server {
+                        cmd: vec!["krea-server".into(), "--port".into(), "7861".into()],
+                        health_url: "http://127.0.0.1:7861/health".into(),
+                        endpoint: Some("http://127.0.0.1:7861".into()),
+                        env: BTreeMap::new(),
+                        cwd: None,
+                        ready_timeout_secs: 600,
+                        adopt: false,
+                    },
+                },
+            ],
+        }
+    }
+
+    /// Load `<home>/models.json`, writing the defaults on first use.
+    pub fn load(home: &Path, llm_base: &str) -> Result<ModelsConfig> {
+        let path = home.join("models.json");
+        if path.exists() {
+            return serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("parse {}", path.display()));
+        }
+        let c = ModelsConfig::defaults(llm_base);
+        std::fs::create_dir_all(home)?;
+        std::fs::write(&path, serde_json::to_string_pretty(&c)?)?;
+        Ok(c)
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        std::fs::write(home.join("models.json"), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn budget_bytes(&self) -> u64 {
+        match self.budget_gb {
+            Some(g) => (g * 1024.0) as u64 * MB,
+            None => mem::physical_bytes().saturating_sub(((self.reserve_gb + 8.0) * 1024.0) as u64 * MB),
+        }
+    }
+
+    pub fn reserve_bytes(&self) -> u64 {
+        (self.reserve_gb * 1024.0) as u64 * MB
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&ModelEntry> {
+        self.models.iter().find(|m| m.name == name)
+    }
+
+    /// Build the scheduler. `builtin` supplies backends for `type: builtin` entries.
+    pub fn build(&self, home: &Path, builtin: &dyn Fn(&str) -> Option<Arc<dyn Backend>>) -> Arc<Scheduler> {
+        let s = Scheduler::new(self.budget_bytes(), self.reserve_bytes(), Box::new(crate::MacMemory));
+        let logs = home.join("logs");
+        let _ = std::fs::create_dir_all(&logs);
+        for m in self.models.iter().filter(|m| m.enabled) {
+            let backend: Option<Arc<dyn Backend>> = match &m.backend {
+                BackendConfig::Builtin => builtin(&m.name),
+                BackendConfig::Lfm { socket, warm } => Some(Arc::new(Lfm {
+                    socket: socket.clone().unwrap_or_else(lfm_socket),
+                    lfm_binary: which("lfm").or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/lfm")).filter(|p| p.exists())),
+                    warm: warm.clone(),
+                })),
+                BackendConfig::Server { cmd, health_url, endpoint, env, cwd, ready_timeout_secs, adopt } => {
+                    let mut sv = Server::new(cmd.clone(), health_url.clone());
+                    sv.endpoint = endpoint.clone();
+                    sv.env = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    sv.cwd = cwd.clone();
+                    sv.ready_timeout = Duration::from_secs(*ready_timeout_secs);
+                    sv.log = Some(logs.join(format!("{}.log", m.name)));
+                    sv.adopt = *adopt;
+                    sv.pidfile = Some(home.join("run").join(format!("{}.pgid", m.name)));
+                    Some(Arc::new(sv))
+                }
+                BackendConfig::External { health_url, process, endpoint } => Some(Arc::new(External { health_url: health_url.clone(), process: process.clone(), endpoint: endpoint.clone() })),
+                BackendConfig::Command { cmd, .. } => Some(Arc::new(Job { program: cmd.first().cloned().unwrap_or_default() })),
+            };
+            if let Some(b) = backend {
+                s.register(&m.name, &m.kind, m.policy.clone(), b);
+            }
+        }
+        s
+    }
+}
+
+/// Fill a command template's placeholders.
+pub fn fill(cmd: &[String], vars: &[(&str, String)]) -> Vec<String> {
+    cmd.iter()
+        .map(|a| {
+            let mut a = a.clone();
+            for (k, v) in vars {
+                a = a.replace(&format!("{{{k}}}"), v);
+            }
+            a
+        })
+        .collect()
+}

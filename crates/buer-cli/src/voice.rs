@@ -7,28 +7,95 @@ use buer_agent::tools::{arg_str, gui::helper, Cx, Tool, ToolOutput};
 use buer_voice::{tts, wav, whisper};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use buer_models::server::Client;
+use std::sync::{Arc, Mutex};
 
 pub struct Voice {
     cfg: Config,
-    tts: OnceLock<Result<tts::Supertonic, String>>,
-    stt: OnceLock<Result<whisper::Whisper, String>>,
+    tts: Mutex<Option<Arc<tts::Supertonic>>>,
+    stt: Mutex<Option<Arc<whisper::Whisper>>>,
+    /// Send work to modeld when it runs (false inside modeld itself).
+    remote: bool,
 }
 
 impl Voice {
     pub fn new(cfg: Config) -> Arc<Voice> {
-        Arc::new(Voice { cfg, tts: OnceLock::new(), stt: OnceLock::new() })
+        Arc::new(Voice { cfg, tts: Mutex::default(), stt: Mutex::default(), remote: true })
     }
 
-    pub fn tts(&self) -> Result<&tts::Supertonic> {
-        self.tts.get_or_init(|| tts::Supertonic::load(&self.cfg.voice.tts_dir).map_err(|e| format!("{e:#}"))).as_ref().map_err(|e| anyhow::anyhow!("TTS unavailable: {e}"))
+    /// Engines in this process only (modeld's own).
+    pub fn local(cfg: Config) -> Arc<Voice> {
+        Arc::new(Voice { cfg, tts: Mutex::default(), stt: Mutex::default(), remote: false })
     }
 
-    pub fn stt(&self) -> Result<&whisper::Whisper> {
-        self.stt.get_or_init(|| whisper::Whisper::load(&self.cfg.voice.whisper_dir).map_err(|e| format!("{e:#}"))).as_ref().map_err(|e| anyhow::anyhow!("STT unavailable: {e}"))
+    pub fn tts(&self) -> Result<Arc<tts::Supertonic>> {
+        let mut g = self.tts.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(Arc::new(tts::Supertonic::load(&self.cfg.voice.tts_dir).context("TTS unavailable")?));
+        }
+        Ok(g.clone().unwrap())
+    }
+
+    pub fn stt(&self) -> Result<Arc<whisper::Whisper>> {
+        let mut g = self.stt.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(Arc::new(whisper::Whisper::load(&self.cfg.voice.whisper_dir).context("STT unavailable")?));
+        }
+        Ok(g.clone().unwrap())
+    }
+
+    /// Drop the engine; its memory is freed once no call is using it.
+    pub fn unload_tts(&self) {
+        self.tts.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    pub fn unload_stt(&self) {
+        self.stt.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// Run `req` in modeld when it is running and serves `model`; None means do it here.
+    fn via_modeld(&self, model: &str, req: Value) -> Option<Result<Value>> {
+        if !self.remote {
+            return None;
+        }
+        let mut c = Client::connect(&self.cfg.home)?;
+        match c.call(req) {
+            Err(e) if e.to_string().starts_with(&format!("unknown model `{model}`")) => None,
+            r => Some(r),
+        }
+    }
+
+    /// Load both engines now (voice conversation start), in modeld when it runs.
+    pub fn warm(&self) -> Result<()> {
+        for m in ["stt", "tts"] {
+            if let Some(r) = self.via_modeld(m, json!({"op": "preload", "model": m})) {
+                r?;
+                continue;
+            }
+            if m == "stt" { self.stt().map(|_| ())? } else { self.tts().map(|_| ())? }
+        }
+        Ok(())
+    }
+
+    fn scratch(&self, stem: &str, ext: &str) -> Result<PathBuf> {
+        let d = self.cfg.home.join("scratch");
+        std::fs::create_dir_all(&d)?;
+        Ok(d.join(format!("{stem}-{}-{}.{ext}", std::process::id(), chrono::Local::now().format("%H%M%S%6f"))))
     }
 
     pub fn synthesize(&self, text: &str, voice: Option<&str>, lang: Option<&str>) -> Result<tts::Speech> {
+        let out = self.scratch("tts", "wav")?;
+        if let Some(r) = self.via_modeld("tts", json!({"op": "tts", "text": text, "voice": voice, "lang": lang, "out": out})) {
+            r?;
+            let (samples, sample_rate) = wav::read_wav(&out)?;
+            let _ = std::fs::remove_file(&out);
+            let seconds = samples.len() as f32 / sample_rate as f32;
+            return Ok(tts::Speech { samples, sample_rate, seconds });
+        }
+        self.synthesize_here(text, voice, lang)
+    }
+
+    pub fn synthesize_here(&self, text: &str, voice: Option<&str>, lang: Option<&str>) -> Result<tts::Speech> {
         let opts = tts::Options {
             voice: voice.unwrap_or(&self.cfg.voice.voice).to_string(),
             lang: lang.map(String::from).or(self.cfg.voice.language.clone()),
@@ -50,6 +117,15 @@ impl Voice {
     }
 
     pub fn transcribe_file(&self, path: &std::path::Path, lang: Option<&str>) -> Result<whisper::Transcript> {
+        let abs = std::path::absolute(path)?;
+        if let Some(r) = self.via_modeld("stt", json!({"op": "stt", "path": abs, "language": lang})) {
+            let v = r?;
+            return Ok(whisper::Transcript { text: v["text"].as_str().unwrap_or("").into(), language: v["language"].as_str().unwrap_or("").into(), tokens: vec![] });
+        }
+        self.transcribe_here(path, lang)
+    }
+
+    pub fn transcribe_here(&self, path: &std::path::Path, lang: Option<&str>) -> Result<whisper::Transcript> {
         let (x, rate) = wav::read_wav(path)?;
         let audio = wav::resample(&x, rate, whisper::SAMPLE_RATE);
         self.stt()?.transcribe(&audio, &whisper::DecodeOptions { language: lang.map(String::from), ..Default::default() })

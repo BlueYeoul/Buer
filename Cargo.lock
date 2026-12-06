@@ -136,6 +136,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "buer-models",
  "chrono",
  "globset",
  "regex",
@@ -153,6 +154,7 @@ dependencies = [
  "anyhow",
  "base64",
  "buer-agent",
+ "buer-models",
  "buer-voice",
  "chrono",
  "serde",
@@ -167,6 +169,17 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "rayon",
+]
+
+[[package]]
+name = "buer-models"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

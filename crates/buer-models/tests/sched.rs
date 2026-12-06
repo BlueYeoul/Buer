@@ -1,0 +1,283 @@
+use anyhow::{bail, Result};
+use buer_models::mem::MB;
+use buer_models::{Backend, Policy, Scheduler, SystemMemory};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const GB: u64 = 1024 * MB;
+
+#[derive(Default)]
+struct World {
+    log: Mutex<Vec<String>>,
+    /// Resident bytes of fake models right now, and the maximum ever seen.
+    resident: AtomicI64,
+    peak: AtomicI64,
+    avail: AtomicU64,
+}
+
+struct Fake {
+    name: String,
+    bytes: i64,
+    w: Arc<World>,
+    fail: AtomicBool,
+    delay: Duration,
+}
+
+impl Backend for Fake {
+    fn load(&self) -> Result<()> {
+        std::thread::sleep(self.delay);
+        if self.fail.load(Ordering::SeqCst) {
+            bail!("boom");
+        }
+        let now = self.w.resident.fetch_add(self.bytes, Ordering::SeqCst) + self.bytes;
+        self.w.peak.fetch_max(now, Ordering::SeqCst);
+        self.w.log.lock().unwrap().push(format!("load {}", self.name));
+        Ok(())
+    }
+    fn unload(&self) -> Result<()> {
+        self.w.resident.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.w.log.lock().unwrap().push(format!("unload {}", self.name));
+        Ok(())
+    }
+}
+
+struct Ext {
+    up: AtomicBool,
+}
+impl Backend for Ext {
+    fn load(&self) -> Result<()> {
+        bail!("external")
+    }
+    fn unload(&self) -> Result<()> {
+        bail!("external")
+    }
+    fn probe(&self) -> Option<bool> {
+        Some(self.up.load(Ordering::SeqCst))
+    }
+    fn managed(&self) -> bool {
+        false
+    }
+}
+
+struct Sys(Arc<World>);
+impl SystemMemory for Sys {
+    fn available(&self) -> u64 {
+        self.0.avail.load(Ordering::SeqCst)
+    }
+}
+
+fn setup(budget_gb: u64) -> (Arc<Scheduler>, Arc<World>) {
+    let w = Arc::new(World::default());
+    w.avail.store(1000 * GB, Ordering::SeqCst);
+    (Scheduler::new(budget_gb * GB, 2 * GB, Box::new(Sys(w.clone()))), w)
+}
+
+fn add(s: &Scheduler, w: &Arc<World>, name: &str, gb: u64, policy: Policy) -> Arc<Fake> {
+    let f = Arc::new(Fake { name: name.into(), bytes: (gb * GB) as i64, w: w.clone(), fail: AtomicBool::new(false), delay: Duration::from_millis(5) });
+    s.register(name, "test", Policy { cost_mb: gb * 1024, ..policy }, f.clone());
+    f
+}
+
+fn p() -> Policy {
+    Policy { cost_mb: 0, priority: 0, idle_secs: 0, pinned: false, transient: false }
+}
+
+fn log(w: &World) -> Vec<String> {
+    w.log.lock().unwrap().clone()
+}
+
+const T: Duration = Duration::from_secs(5);
+
+#[test]
+fn loads_once_and_reuses() {
+    let (s, w) = setup(10);
+    add(&s, &w, "a", 2, p());
+    let l1 = s.acquire("a", T).unwrap();
+    let l2 = s.acquire("a", T).unwrap();
+    drop((l1, l2));
+    drop(s.acquire("a", T).unwrap());
+    assert_eq!(log(&w), ["load a"]);
+}
+
+#[test]
+fn evicts_least_recently_used_idle_model() {
+    let (s, w) = setup(10);
+    add(&s, &w, "a", 4, p());
+    add(&s, &w, "b", 4, p());
+    add(&s, &w, "c", 4, p());
+    drop(s.acquire("a", T).unwrap());
+    drop(s.acquire("b", T).unwrap());
+    std::thread::sleep(Duration::from_millis(5));
+    drop(s.acquire("a", T).unwrap()); // a is now more recent than b
+    drop(s.acquire("c", T).unwrap());
+    assert_eq!(log(&w), ["load a", "load b", "unload b", "load c"]);
+}
+
+#[test]
+fn priority_outranks_recency() {
+    let (s, w) = setup(10);
+    add(&s, &w, "keep", 4, Policy { priority: 5, ..p() });
+    add(&s, &w, "b", 4, p());
+    add(&s, &w, "c", 4, p());
+    drop(s.acquire("b", T).unwrap());
+    drop(s.acquire("keep", T).unwrap());
+    drop(s.acquire("b", T).unwrap()); // b most recent, but lower priority
+    drop(s.acquire("c", T).unwrap());
+    assert_eq!(log(&w).last().unwrap(), "load c");
+    assert!(log(&w).contains(&"unload b".to_string()) && !log(&w).contains(&"unload keep".to_string()));
+}
+
+#[test]
+fn leased_model_is_kept_and_the_request_waits() {
+    let (s, w) = setup(10);
+    add(&s, &w, "a", 6, p());
+    add(&s, &w, "b", 6, p());
+    let la = s.acquire("a", T).unwrap();
+    let s2 = s.clone();
+    let t0 = Instant::now();
+    let h = std::thread::spawn(move || s2.acquire("b", T).map(|_| t0.elapsed()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log(&w), ["load a"], "b must not load while a is leased");
+    drop(la);
+    let waited = h.join().unwrap().unwrap();
+    assert!(waited >= Duration::from_millis(290), "b waited {waited:?}");
+    assert_eq!(log(&w), ["load a", "unload a", "load b"]);
+}
+
+#[test]
+fn timeout_names_what_is_busy() {
+    let (s, w) = setup(10);
+    add(&s, &w, "a", 6, p());
+    add(&s, &w, "b", 6, p());
+    let _la = s.acquire("a", T).unwrap();
+    let e = s.acquire("b", Duration::from_millis(200)).err().unwrap().to_string();
+    assert!(e.contains("timed out") && e.contains("a (6144 MB, 1 in use)"), "{e}");
+}
+
+#[test]
+fn too_big_for_the_budget() {
+    let (s, w) = setup(10);
+    add(&s, &w, "huge", 12, p());
+    let e = s.acquire("huge", T).err().unwrap().to_string();
+    assert!(e.contains("needs 12288 MB") && e.contains("budget is 10240 MB"), "{e}");
+}
+
+#[test]
+fn transient_jobs_free_memory_on_release() {
+    let (s, w) = setup(10);
+    add(&s, &w, "job", 8, Policy { transient: true, ..p() });
+    drop(s.acquire("job", T).unwrap());
+    assert_eq!(log(&w), ["load job", "unload job"]);
+    assert_eq!(w.resident.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn idle_models_unload_on_tick() {
+    let (s, w) = setup(10);
+    add(&s, &w, "a", 2, Policy { idle_secs: 1, ..p() });
+    add(&s, &w, "forever", 2, p());
+    drop(s.acquire("a", T).unwrap());
+    drop(s.acquire("forever", T).unwrap());
+    s.tick();
+    assert_eq!(log(&w).len(), 2);
+    std::thread::sleep(Duration::from_millis(1100));
+    s.tick();
+    assert_eq!(log(&w), ["load a", "load forever", "unload a"]);
+}
+
+#[test]
+fn system_pressure_unloads_idle_models() {
+    let (s, w) = setup(20);
+    add(&s, &w, "a", 2, p());
+    add(&s, &w, "b", 2, Policy { priority: 1, ..p() });
+    drop(s.acquire("a", T).unwrap());
+    drop(s.acquire("b", T).unwrap());
+    w.avail.store(GB, Ordering::SeqCst); // below the 2 GB reserve, and stays there
+    s.tick();
+    assert_eq!(log(&w), ["load a", "load b", "unload a", "unload b"]);
+}
+
+#[test]
+fn low_system_memory_makes_room_before_a_load_that_fits_the_budget() {
+    let (s, w) = setup(20);
+    add(&s, &w, "a", 4, p());
+    add(&s, &w, "b", 4, p());
+    drop(s.acquire("a", T).unwrap());
+    w.avail.store(5 * GB, Ordering::SeqCst); // 5 - 2 reserve < 4 needed
+    drop(s.acquire("b", T).unwrap());
+    assert_eq!(log(&w), ["load a", "unload a", "load b"]);
+}
+
+#[test]
+fn pinned_models_stay() {
+    let (s, w) = setup(10);
+    add(&s, &w, "pin", 6, Policy { pinned: true, ..p() });
+    add(&s, &w, "b", 6, p());
+    drop(s.acquire("pin", T).unwrap());
+    assert!(s.acquire("b", Duration::from_millis(200)).is_err());
+    s.tick();
+    assert_eq!(log(&w), ["load pin"]);
+}
+
+#[test]
+fn external_models_count_but_are_never_stopped() {
+    let (s, w) = setup(10);
+    let ext = Arc::new(Ext { up: AtomicBool::new(true) });
+    s.register("llm", "llm", Policy { cost_mb: 6 * 1024, ..p() }, ext.clone());
+    add(&s, &w, "img", 6, p());
+    let e = s.acquire("img", Duration::from_millis(200)).err().unwrap().to_string();
+    assert!(e.contains("timed out"), "{e}");
+    assert!(s.unload("llm").is_err());
+    // Once the external server is stopped by its owner, the memory is free.
+    ext.up.store(false, Ordering::SeqCst);
+    s.tick();
+    drop(s.acquire("img", T).unwrap());
+    let e = s.acquire("llm", T).err().unwrap().to_string();
+    assert!(e.contains("not running") && e.contains("external"), "{e}");
+}
+
+#[test]
+fn failed_load_is_reported_and_retried() {
+    let (s, w) = setup(10);
+    let f = add(&s, &w, "a", 2, p());
+    f.fail.store(true, Ordering::SeqCst);
+    let e = format!("{:#}", s.acquire("a", T).err().unwrap());
+    assert!(e.contains("boom"), "{e}");
+    assert_eq!(s.status()["used_mb"], 0);
+    f.fail.store(false, Ordering::SeqCst);
+    drop(s.acquire("a", T).unwrap());
+    assert_eq!(log(&w), ["load a"]);
+}
+
+#[test]
+fn concurrent_use_never_exceeds_the_budget() {
+    let (s, w) = setup(10);
+    for (n, gb) in [("a", 4), ("b", 4), ("c", 3), ("d", 5), ("e", 2)] {
+        add(&s, &w, n, gb, p());
+    }
+    let names = ["a", "b", "c", "d", "e"];
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let mut seed = 0x9e37_79b9u32.wrapping_mul(t + 1);
+                for _ in 0..60 {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let m = names[(seed >> 16) as usize % names.len()];
+                    let l = s.acquire(m, Duration::from_secs(20)).expect("acquire");
+                    std::thread::sleep(Duration::from_micros((seed % 3000) as u64));
+                    drop(l);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let peak = w.peak.load(Ordering::SeqCst) as u64;
+    assert!(peak <= 10 * GB, "peak resident {} MB over a 10240 MB budget", peak / MB);
+    let st = s.status();
+    assert!(st["models"].as_array().unwrap().iter().all(|m| m["leases"] == 0));
+    assert!(st["used_mb"].as_u64().unwrap() <= 10 * 1024);
+}

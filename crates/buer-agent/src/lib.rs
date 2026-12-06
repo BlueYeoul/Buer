@@ -7,5 +7,6 @@ pub mod formula;
 pub mod journal;
 pub mod lfm;
 pub mod llm;
+pub mod models;
 pub mod prompts;
 pub mod tools;

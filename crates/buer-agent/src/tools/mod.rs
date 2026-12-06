@@ -2,6 +2,7 @@
 
 pub mod fs;
 pub mod gui;
+pub mod image;
 pub mod memory;
 pub mod schedule;
 pub mod shell;
@@ -182,6 +183,10 @@ pub fn standard_tools() -> Vec<Arc<dyn Tool>> {
 
 pub fn all_tools(rt: &Runtime) -> Vec<Arc<dyn Tool>> {
     let mut v = standard_tools();
+    let images = crate::models::image_models(&rt.cfg.home);
+    if !images.is_empty() {
+        v.push(Arc::new(image::GenerateImage { models: images }));
+    }
     for f in rt.extra_tools.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         v.extend(f());
     }

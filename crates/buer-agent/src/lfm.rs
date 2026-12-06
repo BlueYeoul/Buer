@@ -241,6 +241,7 @@ impl Llm for LfmClient {
 
     fn chat(&self, messages: &[Message], tools: &[Value], on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
         let (req, image) = build_request(messages, tools, self.cfg.max_tokens.min(4096))?;
+        let _lease = crate::models::hold("lfm:")?;
         let result = self.call(&req);
         if let Some(p) = image {
             let _ = std::fs::remove_file(p);

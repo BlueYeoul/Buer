@@ -1,6 +1,7 @@
 //! `buer`: a local, always-available assistant agent.
 
 mod discord;
+mod models;
 mod voice;
 
 use anyhow::{bail, Context, Result};
@@ -26,7 +27,9 @@ USAGE
   buer voice [--text]          talk with Buer (microphone → Whisper → agent → Supertonic)
   buer say \"text\" [--voice F1] [--lang ko] [--out file.wav]
   buer listen [file.wav] [--lang ko]   transcribe a file, or one utterance from the microphone
-  buer daemon                  run scheduled jobs (keep running; see `buer cron`)
+  buer daemon                  run scheduled jobs and the model scheduler (keep running)
+  buer models [status|serve|preload|unload|image|enable|manage|budget]
+                               memory-budgeted model loading (see `buer models help`)
   buer cron list | add NAME \"SCHEDULE\" \"PROMPT\" [--speak] | rm ID | pause ID | resume ID | run ID
   buer discord                 run the Discord bot (owner-only; see `buer discord help`)
   buer doctor                  check model server, helper, permissions and speech models
@@ -253,8 +256,7 @@ fn cmd_voice(cfg: Config, args: &[String]) -> Result<()> {
     let v = Voice::new(cfg.clone());
     eprintln!("Loading speech models…");
     let t0 = std::time::Instant::now();
-    v.stt()?;
-    v.tts()?;
+    v.warm()?;
     eprintln!("ready in {:.1}s — speak after the prompt; say \"끝\" or \"goodbye\" to stop.", t0.elapsed().as_secs_f64());
     let rt = runtime(cfg.clone(), cwd_from(args)?, Arc::new(TtyApprover { auto_yes: false }), printer.sink(), false, Some(v.clone()));
     let mut agent = Agent::main(rt, "The user is talking to you by voice and hears your reply through text-to-speech: answer in short spoken sentences without markdown, lists or code unless asked.");
@@ -336,6 +338,11 @@ fn cmd_daemon(cfg: Config) -> Result<()> {
     let pidfile = cfg.home.join("daemon.pid");
     std::fs::write(&pidfile, std::process::id().to_string())?;
     eprintln!("buer daemon: watching {} (pid {})", cfg.home.join("cron.json").display(), std::process::id());
+    match models::start(&cfg) {
+        Ok(Some(s)) => eprintln!("buer daemon: model scheduler up ({}; budget {} MB)", s.names().join(", "), s.budget() >> 20),
+        Ok(None) => eprintln!("buer daemon: model scheduler already running elsewhere"),
+        Err(e) => eprintln!("buer daemon: model scheduler failed: {e:#}"),
+    }
     let journal = Journal::new(cfg.home.join("journal"));
     loop {
         let now = chrono::Local::now();
@@ -571,6 +578,7 @@ fn cmd_doctor(cfg: Config) -> Result<()> {
     println!("stt         {} {}", cfg.voice.whisper_dir.display(), ok(cfg.voice.whisper_dir.join("model.safetensors").exists()));
     println!("excel       {}", if std::path::Path::new("/Applications/Microsoft Excel.app").exists() { "Microsoft Excel (xlsx_recalc available)" } else { "not installed (formulas are not recalculated)" });
     println!("daemon      {}", if daemon_running(&cfg) { "running" } else { "not running (`buer daemon`)" });
+    println!("models      {}", if models::running(&cfg) { "scheduler running (`buer models`)".to_string() } else { "scheduler not running (models load unscheduled; `buer daemon` runs it)".to_string() });
     println!("discord     {}", match discord::token(&cfg) {
         Err(_) => "not set up (`buer discord help`)".to_string(),
         Ok(t) => match discord::Rest::new(&t).me() {
@@ -597,6 +605,7 @@ fn main() {
             "cron" => cmd_cron(cfg, rest),
             "discord" => cmd_discord(cfg, rest),
             "doctor" => cmd_doctor(cfg),
+            "models" => models::cmd(cfg, rest),
             "tools" => {
                 let rt = runtime(cfg.clone(), std::env::current_dir()?, Arc::new(tools::AutoApprove(false)), Arc::new(|_: &str, _: Event| {}), false, Some(Voice::new(cfg)));
                 for t in tools::all_tools(&rt) {

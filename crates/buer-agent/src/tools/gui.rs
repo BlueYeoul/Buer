@@ -360,6 +360,7 @@ impl Tool for Scroll {
 
 fn lfm_json(args: &[&str]) -> Result<Value> {
     let bin = lfm_binary().context("lfm is not installed")?;
+    let _lease = crate::models::hold("lfm:")?;
     let mut cmd = Command::new(bin);
     cmd.args(args).env("LFM_API_BASE", "");
     let r = super::shell::run_command(cmd, Duration::from_secs(120))?;
