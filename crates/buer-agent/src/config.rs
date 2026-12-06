@@ -63,6 +63,23 @@ pub struct Config {
     /// Path of the Swift helper used for GUI control and audio.
     #[serde(default)]
     pub mac_helper: Option<PathBuf>,
+    #[serde(default)]
+    pub discord: DiscordConfig,
+}
+
+/// Discord bot settings. The bot token is not stored here: it comes from BUER_DISCORD_TOKEN
+/// or `<home>/discord_token` (mode 600).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DiscordConfig {
+    /// User IDs whose messages Buer acts on. Everyone else is ignored.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Guild channels where Buer answers without being mentioned (DMs always work).
+    #[serde(default)]
+    pub free_channels: Vec<String>,
+    /// Channel that receives scheduled-job results.
+    #[serde(default)]
+    pub notify_channel: Option<String>,
 }
 
 pub fn default_fast_model() -> ModelConfig {
@@ -108,6 +125,7 @@ impl Config {
             compact_tokens: default_compact(),
             voice: VoiceConfig { tts_dir, whisper_dir, voice: "F1".into(), language: None, steps: 8, speed: 1.05 },
             mac_helper: None,
+            discord: DiscordConfig::default(),
             home,
         }
     }

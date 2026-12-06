@@ -15,3 +15,7 @@ buer-voice = { path = "../buer-voice" }
 anyhow = "1"
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ureq = { version = "2", features = ["json"] }
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+base64 = "0.22"
+serde = { workspace = true }

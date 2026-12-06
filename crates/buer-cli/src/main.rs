@@ -1,5 +1,6 @@
 //! `buer`: a local, always-available assistant agent.
 
+mod discord;
 mod voice;
 
 use anyhow::{bail, Context, Result};
@@ -27,6 +28,7 @@ USAGE
   buer listen [file.wav] [--lang ko]   transcribe a file, or one utterance from the microphone
   buer daemon                  run scheduled jobs (keep running; see `buer cron`)
   buer cron list | add NAME \"SCHEDULE\" \"PROMPT\" [--speak] | rm ID | pause ID | resume ID | run ID
+  buer discord                 run the Discord bot (owner-only; see `buer discord help`)
   buer doctor                  check model server, helper, permissions and speech models
   buer tools                   list the agent's tools
 
@@ -320,6 +322,9 @@ fn run_job(cfg: &Config, job: &buer_agent::cron::Job) -> Result<String> {
     let inbox = cfg.home.join("inbox").join(format!("{}-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S"), job.id));
     std::fs::write(&inbox, format!("# {}\n\nschedule: {}\nsteps: {}\n\n{}\n\n## Tool log\n{}\n", job.name, job.schedule, stats.steps, text, log.lock().unwrap().join("\n")))?;
     notify(&format!("Buer · {}", job.name), &text);
+    if let Err(e) = discord::notify(cfg, &format!("⏰ {}", job.name), &text) {
+        eprintln!("discord notify failed: {e:#}");
+    }
     if job.speak {
         let _ = v.speak(&text);
     }
@@ -366,6 +371,112 @@ fn daemon_running(cfg: &Config) -> bool {
         .and_then(|p| p.trim().parse::<u32>().ok())
         .map(|pid| std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false))
         .unwrap_or(false)
+}
+
+const DISCORD_HELP: &str = "buer discord — talk to Buer from Discord
+
+  buer discord                 run the bot (keep it running, like `buer daemon`)
+  buer discord token           read the bot token from stdin and store it (mode 600)
+  buer discord allow USER_ID   let this Discord user give instructions (your own ID)
+  buer discord deny USER_ID    remove a user
+  buer discord free CHANNEL_ID answer every message in this server channel, not only mentions
+  buer discord notify CHANNEL_ID|off   post scheduled-job results to this channel
+  buer discord status          show the bot account, invite link and settings
+
+Setup: create an application at https://discord.com/developers/applications, add a bot,
+turn on Message Content Intent (Bot → Privileged Gateway Intents), copy its token, then:
+  pbpaste | buer discord token
+  buer discord allow <your user ID>   (Discord: Settings → Advanced → Developer Mode, then
+                                       right-click your name → Copy User ID)
+  buer discord status                 (open the invite link to add the bot to a server)
+DMs to the bot always work; in servers, mention it.";
+
+/// Change one field of the `discord` section in config.json, leaving the rest as written.
+fn edit_discord_config(cfg: &Config, f: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
+    let path = cfg.home.join("config.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if !v["discord"].is_object() {
+        v["discord"] = json!({"allowed_users": [], "free_channels": [], "notify_channel": null});
+    }
+    f(&mut v["discord"]);
+    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    Ok(())
+}
+
+fn list_edit(v: &mut serde_json::Value, key: &str, id: &str, add: bool) {
+    let mut list: Vec<String> = v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    list.retain(|x| x != id);
+    if add {
+        list.push(id.to_string());
+    }
+    v[key] = json!(list);
+}
+
+fn discord_id(p: &[String]) -> Result<String> {
+    let id = p.get(1).context("give a numeric Discord ID")?.trim().to_string();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        bail!("`{id}` is not a Discord ID (a long number; enable Developer Mode and use Copy ID)");
+    }
+    Ok(id)
+}
+
+fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
+    let p = positionals(args);
+    match p.first().map(String::as_str).unwrap_or("run") {
+        "run" => discord::run_bot(cfg),
+        "help" | "-h" | "--help" => {
+            println!("{DISCORD_HELP}");
+            Ok(())
+        }
+        "token" => {
+            let mut t = String::new();
+            std::io::stdin().read_line(&mut t)?;
+            let t = t.trim();
+            if t.is_empty() {
+                bail!("no token on stdin (try: pbpaste | buer discord token)");
+            }
+            let me = discord::Rest::new(t).me().context("Discord rejected this token")?;
+            let path = discord::token_path(&cfg);
+            std::fs::write(&path, t)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            println!("stored token for bot {} ({}) in {}", me["username"].as_str().unwrap_or("?"), me["id"].as_str().unwrap_or("?"), path.display());
+            Ok(())
+        }
+        "allow" | "deny" => {
+            let id = discord_id(&p)?;
+            let add = p[0] == "allow";
+            edit_discord_config(&cfg, |d| list_edit(d, "allowed_users", &id, add))?;
+            println!("{} {id}", if add { "allowed" } else { "removed" });
+            Ok(())
+        }
+        "free" | "unfree" => {
+            let id = discord_id(&p)?;
+            let add = p[0] == "free";
+            edit_discord_config(&cfg, |d| list_edit(d, "free_channels", &id, add))?;
+            println!("{} channel {id}", if add { "answering every message in" } else { "mention-only in" });
+            Ok(())
+        }
+        "notify" => {
+            let off = p.get(1).map(String::as_str) == Some("off");
+            let id = if off { None } else { Some(discord_id(&p)?) };
+            edit_discord_config(&cfg, |d| d["notify_channel"] = json!(id))?;
+            println!("{}", id.map_or("scheduled-job results: local only".into(), |i| format!("scheduled-job results also go to channel {i}")));
+            Ok(())
+        }
+        "status" => {
+            let token = discord::token(&cfg)?;
+            let me = discord::Rest::new(&token).me()?;
+            let id = me["id"].as_str().unwrap_or("?");
+            println!("bot        {} ({id})", me["username"].as_str().unwrap_or("?"));
+            println!("invite     https://discord.com/oauth2/authorize?client_id={id}&scope=bot&permissions={}", discord::PERMISSIONS);
+            println!("owners     {:?}", cfg.discord.allowed_users);
+            println!("free       {:?}", cfg.discord.free_channels);
+            println!("notify     {}", cfg.discord.notify_channel.as_deref().unwrap_or("-"));
+            Ok(())
+        }
+        other => bail!("unknown discord command {other}\n\n{DISCORD_HELP}"),
+    }
 }
 
 fn cmd_cron(cfg: Config, args: &[String]) -> Result<()> {
@@ -460,6 +571,13 @@ fn cmd_doctor(cfg: Config) -> Result<()> {
     println!("stt         {} {}", cfg.voice.whisper_dir.display(), ok(cfg.voice.whisper_dir.join("model.safetensors").exists()));
     println!("excel       {}", if std::path::Path::new("/Applications/Microsoft Excel.app").exists() { "Microsoft Excel (xlsx_recalc available)" } else { "not installed (formulas are not recalculated)" });
     println!("daemon      {}", if daemon_running(&cfg) { "running" } else { "not running (`buer daemon`)" });
+    println!("discord     {}", match discord::token(&cfg) {
+        Err(_) => "not set up (`buer discord help`)".to_string(),
+        Ok(t) => match discord::Rest::new(&t).me() {
+            Ok(me) => format!("bot {} · owners {}", me["username"].as_str().unwrap_or("?"), cfg.discord.allowed_users.len()),
+            Err(e) => format!("token stored but rejected: {e:#}"),
+        },
+    });
     Ok(())
 }
 
@@ -477,6 +595,7 @@ fn main() {
             "listen" => cmd_listen(cfg, rest),
             "daemon" => cmd_daemon(cfg),
             "cron" => cmd_cron(cfg, rest),
+            "discord" => cmd_discord(cfg, rest),
             "doctor" => cmd_doctor(cfg),
             "tools" => {
                 let rt = runtime(cfg.clone(), std::env::current_dir()?, Arc::new(tools::AutoApprove(false)), Arc::new(|_: &str, _: Event| {}), false, Some(Voice::new(cfg)));
