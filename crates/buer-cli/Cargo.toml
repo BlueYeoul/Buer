@@ -1,0 +1,17 @@
+[package]
+name = "buer-cli"
+description = "The `buer` command: chat, one-shot runs, scheduler daemon and voice conversation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "buer"
+path = "src/main.rs"
+
+[dependencies]
+buer-agent = { path = "../buer-agent" }
+buer-voice = { path = "../buer-voice" }
+anyhow = "1"
+serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

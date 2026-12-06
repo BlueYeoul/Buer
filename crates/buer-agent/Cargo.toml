@@ -1,0 +1,18 @@
+[package]
+name = "buer-agent"
+description = "Buer's Deep-Agents style harness: planning, subagents, files, tools, cron, memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", features = ["json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+regex = "1"
+globset = "0.4"
+walkdir = "2"
+umya-spreadsheet = "2"
+base64 = "0.22"

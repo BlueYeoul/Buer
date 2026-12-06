@@ -1,0 +1,141 @@
+//! Buer configuration (`~/.buer/config.json`), with defaults for the local Qwen server.
+
+use crate::llm::ModelConfig;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubagentSpec {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
+    /// Tool names this subagent may use (empty = all except `task`).
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub model: Option<ModelConfig>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    pub tts_dir: PathBuf,
+    pub whisper_dir: PathBuf,
+    pub voice: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_steps")]
+    pub steps: usize,
+    #[serde(default = "default_speed")]
+    pub speed: f32,
+}
+
+fn default_steps() -> usize {
+    8
+}
+fn default_speed() -> f32 {
+    1.05
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(skip)]
+    pub home: PathBuf,
+    #[serde(skip)]
+    pub workspace: PathBuf,
+    pub model: ModelConfig,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSpec>,
+    /// Directories Buer may write without asking (the workspace and ~/.buer are always allowed).
+    #[serde(default)]
+    pub writable_roots: Vec<PathBuf>,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+    /// Prompt tokens above which older turns are summarised.
+    #[serde(default = "default_compact")]
+    pub compact_tokens: u64,
+    pub voice: VoiceConfig,
+    /// Path of the Swift helper used for GUI control and audio.
+    #[serde(default)]
+    pub mac_helper: Option<PathBuf>,
+}
+
+fn default_max_steps() -> usize {
+    40
+}
+fn default_compact() -> u64 {
+    40_000
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn hf_snapshot(repo: &str) -> Option<PathBuf> {
+    let d = home_dir().join(".cache/huggingface/hub").join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| p.join("config.json").exists())
+}
+
+impl Config {
+    pub fn default_for(home: PathBuf) -> Config {
+        let h = home_dir();
+        let models = std::env::var_os("BUER_MODELS").map(PathBuf::from).unwrap_or_else(|| home.join("models"));
+        let tts_dir = [models.join("supertonic-3"), PathBuf::from("/Volumes/Osaka/Buer/models/supertonic-3")].into_iter().find(|p| p.join("onnx").exists()).unwrap_or(models.join("supertonic-3"));
+        let whisper_dir = hf_snapshot("openai/whisper-large-v3-turbo").or_else(|| hf_snapshot("openai/whisper-small")).unwrap_or(models.join("whisper"));
+        Config {
+            workspace: home.join("workspace"),
+            model: ModelConfig {
+                base_url: std::env::var("BUER_API_BASE").unwrap_or_else(|_| "http://127.0.0.1:23546/v1".into()),
+                model: std::env::var("BUER_MODEL").unwrap_or_else(|_| "Qwen4-35B-A3B-FP8".into()),
+                api_key: std::env::var("BUER_API_KEY").ok(),
+                max_tokens: 8192,
+                temperature: Some(0.6),
+                timeout_secs: 900,
+            },
+            subagents: vec![],
+            writable_roots: vec![h.join("Documents"), h.join("Desktop"), h.join("Downloads"), std::env::temp_dir()],
+            max_steps: default_max_steps(),
+            compact_tokens: default_compact(),
+            voice: VoiceConfig { tts_dir, whisper_dir, voice: "F1".into(), language: None, steps: 8, speed: 1.05 },
+            mac_helper: None,
+            home,
+        }
+    }
+
+    /// Load `<home>/config.json`, writing defaults on first run. `BUER_HOME` overrides the home.
+    pub fn load() -> Result<Config> {
+        let home = std::env::var_os("BUER_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".buer"));
+        Config::load_from(&home)
+    }
+
+    pub fn load_from(home: &Path) -> Result<Config> {
+        std::fs::create_dir_all(home).with_context(|| format!("create {}", home.display()))?;
+        let path = home.join("config.json");
+        let mut cfg = if path.exists() {
+            let mut c: Config = serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("parse {}", path.display()))?;
+            c.home = home.to_path_buf();
+            c
+        } else {
+            let c = Config::default_for(home.to_path_buf());
+            std::fs::write(&path, serde_json::to_string_pretty(&c)?)?;
+            c
+        };
+        if let Ok(b) = std::env::var("BUER_API_BASE") {
+            cfg.model.base_url = b;
+        }
+        if let Ok(m) = std::env::var("BUER_MODEL") {
+            cfg.model.model = m;
+        }
+        cfg.workspace = home.join("workspace");
+        for d in ["workspace", "memory", "journal", "inbox", "sessions", "skills"] {
+            std::fs::create_dir_all(home.join(d))?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn memory_dir(&self) -> PathBuf {
+        self.home.join("memory")
+    }
+}
