@@ -60,16 +60,100 @@ void buer_layernorm(int n, const float *x, const float *gamma, const float *beta
     }
 }
 
+// exp(x) for four lanes: x = n·ln2 + r with |r| <= ln2/2 (two-constant reduction), a degree-6
+// polynomial for e^r, then scaling by 2^n through the exponent bits. Max error about 1 ulp
+// over the float range; inputs below -87.3 flush to 0, above 88.7 saturate to +inf.
+static inline float32x4_t exp4(float32x4_t x) {
+    const float32x4_t hi = vdupq_n_f32(88.7228f), lo = vdupq_n_f32(-87.3365f);
+    uint32x4_t under = vcltq_f32(x, lo);
+    x = vminq_f32(vmaxq_f32(x, lo), hi);
+    float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_n_f32(x, n, 0.693359375f);
+    r = vfmsq_n_f32(r, n, -2.12194440e-4f);
+    float32x4_t p = vdupq_n_f32(1.0f / 720);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 120), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    // 2^n, split in two factors so n = 128 (x near 88.7) does not overflow the exponent field.
+    int32x4_t ni = vcvtq_s32_f32(n);
+    int32x4_t h = vshrq_n_s32(ni, 1);
+    float32x4_t s1 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(h, vdupq_n_s32(127)), 23));
+    float32x4_t s2 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vsubq_s32(ni, h), vdupq_n_s32(127)), 23));
+    float32x4_t y = vmulq_f32(vmulq_f32(p, s1), s2);
+    return vbslq_f32(under, vdupq_n_f32(0.f), y);
+}
+
+extern "C" void buer_exp(size_t n, const float *x, float *out) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) vst1q_f32(out + i, exp4(vld1q_f32(x + i)));
+    for (; i < n; i++) out[i] = std::exp(x[i]);
+}
+
+// y[r] = dot(W[r, :], x) for rows [r0, r1) of a row-major weight in float16 (widened to
+// float32 before the multiply, so results equal a float32 GEMV on the same weights).
+void buer_gemv_f16(int K, const __fp16 *w, const float *x, float *y, int r0, int r1) {
+    for (int r = r0; r < r1; r++) {
+        const __fp16 *wr = w + (size_t)r * K;
+        float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+        int k = 0;
+        for (; k + 16 <= K; k += 16) {
+            float16x8_t h0 = vld1q_f16(wr + k), h1 = vld1q_f16(wr + k + 8);
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vld1q_f32(x + k));
+            a1 = vfmaq_f32(a1, vcvt_high_f32_f16(h0), vld1q_f32(x + k + 4));
+            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h1)), vld1q_f32(x + k + 8));
+            a3 = vfmaq_f32(a3, vcvt_high_f32_f16(h1), vld1q_f32(x + k + 12));
+        }
+        float acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        for (; k < K; k++) acc += (float)wr[k] * x[k];
+        y[r] = acc;
+    }
+}
+
+void buer_gemv_f32(int K, const float *w, const float *x, float *y, int r0, int r1) {
+    for (int r = r0; r < r1; r++) {
+        const float *wr = w + (size_t)r * K;
+        float32x4_t a0 = vdupq_n_f32(0.f), a1 = a0, a2 = a0, a3 = a0;
+        int k = 0;
+        for (; k + 16 <= K; k += 16) {
+            a0 = vfmaq_f32(a0, vld1q_f32(wr + k), vld1q_f32(x + k));
+            a1 = vfmaq_f32(a1, vld1q_f32(wr + k + 4), vld1q_f32(x + k + 4));
+            a2 = vfmaq_f32(a2, vld1q_f32(wr + k + 8), vld1q_f32(x + k + 8));
+            a3 = vfmaq_f32(a3, vld1q_f32(wr + k + 12), vld1q_f32(x + k + 12));
+        }
+        float acc = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        for (; k < K; k++) acc += wr[k] * x[k];
+        y[r] = acc;
+    }
+}
+
 void buer_softmax(int n, const float *x, float *out, int r0, int r1) {
     for (int r = r0; r < r1; r++) {
         const float *xr = x + (size_t)r * n;
         float *o = out + (size_t)r * n;
-        float mx = -INFINITY;
-        for (int i = 0; i < n; i++) mx = xr[i] > mx ? xr[i] : mx;
-        double sum = 0.0;
-        for (int i = 0; i < n; i++) { float e = std::exp(xr[i] - mx); o[i] = e; sum += e; }
-        float inv = (float)(1.0 / sum);
-        for (int i = 0; i < n; i++) o[i] *= inv;
+        float32x4_t m4 = vdupq_n_f32(-INFINITY);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) m4 = vmaxq_f32(m4, vld1q_f32(xr + i));
+        float mx = vmaxvq_f32(m4);
+        for (; i < n; i++) mx = xr[i] > mx ? xr[i] : mx;
+        if (mx == -INFINITY) {
+            // Fully masked row: no probability mass anywhere.
+            for (int j = 0; j < n; j++) o[j] = 0.f;
+            continue;
+        }
+        float32x4_t s4 = vdupq_n_f32(0.f), vm = vdupq_n_f32(mx);
+        for (i = 0; i + 4 <= n; i += 4) {
+            float32x4_t e = exp4(vsubq_f32(vld1q_f32(xr + i), vm));
+            vst1q_f32(o + i, e);
+            s4 = vaddq_f32(s4, e);
+        }
+        double sum = vaddvq_f32(s4);
+        for (; i < n; i++) { float e = std::exp(xr[i] - mx); o[i] = e; sum += e; }
+        float32x4_t inv = vdupq_n_f32((float)(1.0 / sum));
+        for (i = 0; i + 4 <= n; i += 4) vst1q_f32(o + i, vmulq_f32(vld1q_f32(o + i), inv));
+        for (; i < n; i++) o[i] *= (float)(1.0 / sum);
     }
 }
 
@@ -78,7 +162,7 @@ enum Unary { ERF = 0, EXP = 1, TANH = 2, SIN = 3, COS = 4, SOFTPLUS = 5, RELU = 
 void buer_unary(int op, size_t n, const float *x, float *out) {
     switch (op) {
     case ERF: for (size_t i = 0; i < n; i++) out[i] = std::erf(x[i]); break;
-    case EXP: for (size_t i = 0; i < n; i++) out[i] = std::exp(x[i]); break;
+    case EXP: buer_exp(n, x, out); break;
     case TANH: for (size_t i = 0; i < n; i++) out[i] = std::tanh(x[i]); break;
     case SIN: for (size_t i = 0; i < n; i++) out[i] = std::sin(x[i]); break;
     case COS: for (size_t i = 0; i < n; i++) out[i] = std::cos(x[i]); break;

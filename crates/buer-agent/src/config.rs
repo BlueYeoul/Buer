@@ -46,6 +46,9 @@ pub struct Config {
     #[serde(skip)]
     pub workspace: PathBuf,
     pub model: ModelConfig,
+    /// Fast local model for subagents doing narrow, repetitive work (LFM3-VL via the lfm daemon).
+    #[serde(default = "default_fast_model")]
+    pub fast_model: ModelConfig,
     #[serde(default)]
     pub subagents: Vec<SubagentSpec>,
     /// Directories Buer may write without asking (the workspace and ~/.buer are always allowed).
@@ -60,6 +63,10 @@ pub struct Config {
     /// Path of the Swift helper used for GUI control and audio.
     #[serde(default)]
     pub mac_helper: Option<PathBuf>,
+}
+
+pub fn default_fast_model() -> ModelConfig {
+    ModelConfig { base_url: "lfm:".into(), model: "LFM3-VL-2B".into(), api_key: None, max_tokens: 1024, temperature: None, timeout_secs: 300 }
 }
 
 fn default_max_steps() -> usize {
@@ -94,6 +101,7 @@ impl Config {
                 temperature: Some(0.6),
                 timeout_secs: 900,
             },
+            fast_model: default_fast_model(),
             subagents: vec![],
             writable_roots: vec![h.join("Documents"), h.join("Desktop"), h.join("Downloads"), std::env::temp_dir()],
             max_steps: default_max_steps(),
@@ -133,6 +141,21 @@ impl Config {
             std::fs::create_dir_all(home.join(d))?;
         }
         Ok(cfg)
+    }
+
+    /// Subagent types: configured ones plus those the agent defined at runtime (subagents.json).
+    pub fn subagent_types(&self) -> Vec<SubagentSpec> {
+        let mut all = self.subagents.clone();
+        if let Ok(b) = std::fs::read(self.home.join("subagents.json")) {
+            if let Ok(defined) = serde_json::from_slice::<Vec<SubagentSpec>>(&b) {
+                for d in defined {
+                    if !all.iter().any(|s| s.name == d.name) {
+                        all.push(d);
+                    }
+                }
+            }
+        }
+        all
     }
 
     pub fn memory_dir(&self) -> PathBuf {

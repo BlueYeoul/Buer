@@ -84,20 +84,100 @@ fn full(n: usize) -> Vec<Option<usize>> {
     (0..n).map(Some).collect()
 }
 
-fn binary_map<T: Copy, U>(a: &[T], ash: &[usize], b: &[T], bsh: &[usize], f: impl Fn(T, T) -> U + Sync) -> Result<(Vec<usize>, Vec<U>)> {
+/// Elementwise `f(a, b)` with numpy broadcasting. Dimensions are merged where both
+/// operands stay contiguous, so the inner loop runs over a long stride-0/1 run; large
+/// outputs are split across threads by rows.
+fn binary_map<T: Copy + Sync, U: Copy + Default + Send + Sync>(a: &[T], ash: &[usize], b: &[T], bsh: &[usize], f: impl Fn(T, T) -> U + Sync) -> Result<(Vec<usize>, Vec<U>)> {
     let out = broadcast_shape(&[ash, bsh])?;
-    let v = if ash == bsh {
-        a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect()
-    } else if b.len() == 1 && out == ash {
-        let y = b[0];
-        a.iter().map(|&x| f(x, y)).collect()
-    } else if a.len() == 1 && out == bsh {
-        let x = a[0];
-        b.iter().map(|&y| f(x, y)).collect()
-    } else {
-        let (oa, ob) = (broadcast_offsets(&out, ash), broadcast_offsets(&out, bsh));
-        oa.iter().zip(&ob).map(|(&i, &j)| f(a[i], b[j])).collect()
+    let n: usize = out.iter().product();
+    let rank = out.len();
+    let bstrides = |sh: &[usize]| -> Vec<usize> {
+        let st = strides(sh);
+        let mut v = vec![0usize; rank];
+        for i in 0..sh.len() {
+            v[rank - sh.len() + i] = if sh[i] == 1 { 0 } else { st[i] };
+        }
+        v
     };
+    let (sa, sb) = (bstrides(ash), bstrides(bsh));
+    // Merge adjacent dims (outer into inner) while both operands keep a single stride.
+    let mut dims: Vec<(usize, usize, usize)> = vec![]; // (extent, stride a, stride b), outermost first
+    for i in 0..rank {
+        if out[i] == 1 {
+            continue;
+        }
+        dims.push((out[i], sa[i], sb[i]));
+    }
+    let mut merged: Vec<(usize, usize, usize)> = vec![];
+    for d in dims.into_iter().rev() {
+        if let Some(inner) = merged.last_mut() {
+            if d.1 == inner.1 * inner.0 && d.2 == inner.2 * inner.0 {
+                inner.0 *= d.0;
+                continue;
+            }
+        }
+        merged.push(d);
+    }
+    merged.reverse();
+    let (inner, ia, ib) = merged.pop().unwrap_or((1, 0, 0));
+    let outer: Vec<(usize, usize, usize)> = merged;
+    let rows = n / inner.max(1);
+    let row = |r: usize, dst: &mut [U]| {
+        let (mut oa, mut ob, mut rem) = (0usize, 0usize, r);
+        for &(ext, s1, s2) in outer.iter().rev() {
+            let i = rem % ext;
+            rem /= ext;
+            oa += i * s1;
+            ob += i * s2;
+        }
+        match (ia, ib) {
+            (1, 1) => {
+                for ((d, &x), &y) in dst.iter_mut().zip(&a[oa..oa + inner]).zip(&b[ob..ob + inner]) {
+                    *d = f(x, y);
+                }
+            }
+            (1, 0) => {
+                let y = b[ob];
+                for (d, &x) in dst.iter_mut().zip(&a[oa..oa + inner]) {
+                    *d = f(x, y);
+                }
+            }
+            (0, 1) => {
+                let x = a[oa];
+                for (d, &y) in dst.iter_mut().zip(&b[ob..ob + inner]) {
+                    *d = f(x, y);
+                }
+            }
+            _ => {
+                for (t, d) in dst.iter_mut().enumerate() {
+                    *d = f(a[oa + t * ia], b[ob + t * ib]);
+                }
+            }
+        }
+    };
+    let mut v = vec![U::default(); n];
+    if n < 1 << 16 {
+        for (r, dst) in v.chunks_mut(inner.max(1)).enumerate() {
+            row(r, dst);
+        }
+    } else if rows == 1 {
+        use rayon::prelude::*;
+        let chunk = 1 << 15;
+        v.par_chunks_mut(chunk).enumerate().for_each(|(c, dst)| {
+            let s0 = c * chunk;
+            for (t, d) in dst.iter_mut().enumerate() {
+                *d = f(a[(s0 + t) * ia], b[(s0 + t) * ib]);
+            }
+        });
+    } else {
+        use rayon::prelude::*;
+        let per = (1usize << 15).div_ceil(inner).max(1);
+        v.par_chunks_mut(per * inner).enumerate().for_each(|(c, block)| {
+            for (i, dst) in block.chunks_mut(inner).enumerate() {
+                row(c * per + i, dst);
+            }
+        });
+    }
     Ok((out, v))
 }
 
@@ -105,15 +185,15 @@ fn arith(node: &Node, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let op = node.op.as_str();
     match (&*a.data, &*b.data) {
         (Data::F32(x), Data::F32(y)) => {
-            let f: fn(f32, f32) -> f32 = match op {
-                "Add" => |x, y| x + y,
-                "Sub" => |x, y| x - y,
-                "Mul" => |x, y| x * y,
-                "Div" => |x, y| x / y,
-                "Pow" => |x, y| if y == 2.0 { x * x } else if y == 0.5 { x.sqrt() } else { x.powf(y) },
+            // One instantiation per op so the inner loops inline and vectorize.
+            let (s, v) = match op {
+                "Add" => binary_map(x, &a.shape, y, &b.shape, |x: f32, y: f32| x + y)?,
+                "Sub" => binary_map(x, &a.shape, y, &b.shape, |x: f32, y: f32| x - y)?,
+                "Mul" => binary_map(x, &a.shape, y, &b.shape, |x: f32, y: f32| x * y)?,
+                "Div" => binary_map(x, &a.shape, y, &b.shape, |x: f32, y: f32| x / y)?,
+                "Pow" => binary_map(x, &a.shape, y, &b.shape, |x: f32, y: f32| if y == 2.0 { x * x } else if y == 0.5 { x.sqrt() } else { x.powf(y) })?,
                 _ => bail!("{op} on float"),
             };
-            let (s, v) = binary_map(x, &a.shape, y, &b.shape, f)?;
             Tensor::f32(s, v)
         }
         (Data::I64(x), Data::I64(y)) => {
@@ -152,6 +232,7 @@ fn unary_f32(op: &str, x: &Tensor) -> Result<Tensor> {
         "Sigmoid" => k::Unary::Sigmoid,
         "Log" => k::Unary::Log,
         "Abs" => k::Unary::Abs,
+        "Gelu" => k::Unary::Gelu,
         _ => bail!("unknown unary {op}"),
     };
     if let Data::I64(v) = &*x.data {
@@ -221,7 +302,7 @@ pub fn matmul(a: &Tensor, b: &Tensor, packed: Option<&k::PackedB>) -> Result<Ten
     Tensor::f32(out_shape, out)
 }
 
-fn conv(node: &Node, x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
+fn conv(node: &Node, x: &Tensor, w: &Tensor, b: Option<&Tensor>, packed: Option<&k::PackedB>) -> Result<Tensor> {
     ensure!(x.rank() == 3 && w.rank() == 3, "only 1-D Conv is supported (got {:?})", x.shape);
     let (n, c, l) = (x.shape[0], x.shape[1], x.shape[2]);
     let (o, cg, ks) = (w.shape[0], w.shape[1], w.shape[2]);
@@ -260,6 +341,26 @@ fn conv(node: &Node, x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tenso
         }
         let og = o / group;
         let rows = cg * ks;
+        if let (Some(pw), 1) = (packed, group) {
+            // outᵀ[lout, o] = colᵀ · Wᵀ with W packed at load; col is read transposed in place.
+            let col_owned;
+            let col: &[f32] = if ks == 1 && stride == 1 {
+                &xp[..c * lp]
+            } else {
+                let mut cv = vec![0f32; rows * lout];
+                im2col(xp, c, lp, ks, dil, stride, lout, &mut cv);
+                col_owned = cv;
+                &col_owned
+            };
+            let ld = if ks == 1 && stride == 1 { lp } else { lout };
+            let mut ot = vec![0f32; lout * o];
+            k::gemm_packed(lout, col, ld, true, pw, &mut ot, o, 1.0, 0.0);
+            transpose_into(&ot, lout, o, ob);
+            if let Some(bv) = bv {
+                add_row_bias(ob, bv, lout);
+            }
+            continue;
+        }
         let mut col = vec![0f32; rows * lout];
         for g in 0..group {
             for ci in 0..cg {
@@ -287,6 +388,44 @@ fn conv(node: &Node, x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tenso
         }
     }
     Tensor::f32(vec![n, o, lout], out)
+}
+
+fn im2col(xp: &[f32], c: usize, lp: usize, ks: usize, dil: usize, stride: usize, lout: usize, col: &mut [f32]) {
+    for ci in 0..c {
+        let xc = &xp[ci * lp..(ci + 1) * lp];
+        for kk in 0..ks {
+            let dst = &mut col[(ci * ks + kk) * lout..(ci * ks + kk + 1) * lout];
+            if stride == 1 {
+                dst.copy_from_slice(&xc[kk * dil..kk * dil + lout]);
+            } else {
+                for (t, d) in dst.iter_mut().enumerate() {
+                    *d = xc[t * stride + kk * dil];
+                }
+            }
+        }
+    }
+}
+
+/// dst[c, r] = src[r, c] for a rows×cols source, in cache-sized tiles.
+fn transpose_into(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
+    const T: usize = 32;
+    for r0 in (0..rows).step_by(T) {
+        for c0 in (0..cols).step_by(T) {
+            for r in r0..(r0 + T).min(rows) {
+                for c in c0..(c0 + T).min(cols) {
+                    dst[c * rows + r] = src[r * cols + c];
+                }
+            }
+        }
+    }
+}
+
+fn add_row_bias(out: &mut [f32], bias: &[f32], len: usize) {
+    for (oi, &bb) in bias.iter().enumerate() {
+        for v in &mut out[oi * len..(oi + 1) * len] {
+            *v += bb;
+        }
+    }
 }
 
 fn transpose(t: &Tensor, perm: &[usize]) -> Result<Tensor> {
@@ -452,7 +591,7 @@ pub fn run(node: &Node, ins: Inputs, packed: Option<&k::PackedB>) -> Result<Vec<
     let one = |t: Tensor| Ok(vec![t]);
     match op {
         "Add" | "Sub" | "Mul" | "Div" | "Pow" => one(arith(node, req(ins, 0, node)?, req(ins, 1, node)?)?),
-        "Erf" | "Exp" | "Tanh" | "Sin" | "Cos" | "Softplus" | "Relu" | "Reciprocal" | "Neg" | "Sqrt" | "Sigmoid" | "Log" | "Abs" => one(unary_f32(op, req(ins, 0, node)?)?),
+        "Erf" | "Exp" | "Tanh" | "Sin" | "Cos" | "Softplus" | "Relu" | "Reciprocal" | "Neg" | "Sqrt" | "Sigmoid" | "Log" | "Abs" | "Gelu" => one(unary_f32(op, req(ins, 0, node)?)?),
         "Identity" => one(req(ins, 0, node)?.clone()),
         "MatMul" => one(matmul(req(ins, 0, node)?, req(ins, 1, node)?, packed)?),
         "Gemm" => {
@@ -481,7 +620,7 @@ pub fn run(node: &Node, ins: Inputs, packed: Option<&k::PackedB>) -> Result<Vec<
             k::gemm_packed(m, a.as_f32()?, a.shape[1], ta, p, &mut out, n, alpha, if opt(ins, 2).is_some() { beta } else { 0.0 });
             one(Tensor::f32(vec![m, n], out)?)
         }
-        "Conv" => one(conv(node, req(ins, 0, node)?, req(ins, 1, node)?, opt(ins, 2))?),
+        "Conv" => one(conv(node, req(ins, 0, node)?, req(ins, 1, node)?, opt(ins, 2), packed)?),
         "LayerNormalization" => {
             let x = req(ins, 0, node)?;
             let ax = axis(node.int("axis", -1), x.rank())?;

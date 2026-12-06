@@ -170,7 +170,7 @@ pub fn clip(s: &str, max: usize) -> String {
 
 /// The standard tool set (front ends may append more through `Runtime::extra_tools`).
 pub fn standard_tools() -> Vec<Arc<dyn Tool>> {
-    let mut v: Vec<Arc<dyn Tool>> = vec![Arc::new(todos::WriteTodos), Arc::new(task::Task)];
+    let mut v: Vec<Arc<dyn Tool>> = vec![Arc::new(todos::WriteTodos), Arc::new(task::Task), Arc::new(task::DefineSubagent)];
     v.extend(fs::tools());
     v.extend(shell::tools());
     v.extend(xlsx::tools());

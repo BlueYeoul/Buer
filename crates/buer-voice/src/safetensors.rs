@@ -61,6 +61,20 @@ impl SafeTensors {
         self.entries.contains_key(name)
     }
 
+    /// A tensor as a one-row-product weight, keeping float16 storage when the file has it.
+    pub fn gemv(&self, name: &str) -> Result<buer_kernels::Gemv> {
+        let (dtype, shape, a, b) = self.entries.get(name).with_context(|| format!("missing tensor {name}"))?;
+        ensure!(shape.len() == 2, "{name}: gemv needs a matrix");
+        if dtype == "F16" {
+            let raw = &self.bytes[self.base + a..self.base + b];
+            let bits: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect();
+            ensure!(bits.len() == shape[0] * shape[1], "{name}: size mismatch");
+            return Ok(buer_kernels::Gemv::f16(shape[0], shape[1], bits));
+        }
+        let (s, v) = self.get(name)?;
+        Ok(buer_kernels::Gemv::f32(s[0], s[1], v))
+    }
+
     pub fn get(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
         let (dtype, shape, a, b) = self.entries.get(name).with_context(|| format!("missing tensor {name}"))?;
         let raw = &self.bytes[self.base + a..self.base + b];

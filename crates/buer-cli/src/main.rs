@@ -124,7 +124,7 @@ impl Printer {
 }
 
 fn runtime(cfg: Config, cwd: PathBuf, approver: Arc<dyn Approver>, events: tools::EventSink, unattended: bool, voice: Option<Arc<Voice>>) -> Arc<Runtime> {
-    let llm: Arc<dyn Llm> = Arc::new(OpenAiClient::new(cfg.model.clone()));
+    let llm: Arc<dyn Llm> = buer_agent::llm::client_for(&cfg.model);
     let rt = Runtime { journal: Journal::new(cfg.home.join("journal")), llm, approver, events, extra_tools: Mutex::new(vec![]), cwd, unattended, cfg };
     if let Some(v) = voice {
         rt.extra_tools.lock().unwrap().push(Arc::new(move || vec![Arc::new(voice::SpeakTool(v.clone())) as Arc<dyn Tool>, Arc::new(voice::TranscribeTool(v.clone()))]));

@@ -208,7 +208,16 @@ pub struct Speech {
 
 impl Supertonic {
     pub fn load(dir: impl AsRef<Path>) -> Result<Supertonic> {
-        let dir = dir.as_ref().to_path_buf();
+        let t = std::time::Instant::now();
+        let m = Supertonic::load_inner(dir.as_ref());
+        if buer_onnx::profiling() {
+            eprintln!("[profile] supertonic load {:.0}ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        m
+    }
+
+    fn load_inner(dir: &Path) -> Result<Supertonic> {
+        let dir = dir.to_path_buf();
         let onnx = dir.join("onnx");
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(onnx.join("tts.json")).context("tts.json")?)?;
         let indexer: Vec<i64> = serde_json::from_slice(&std::fs::read(onnx.join("unicode_indexer.json"))?)?;

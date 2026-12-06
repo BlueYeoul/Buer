@@ -21,14 +21,42 @@ mod ffi {
             n: i32, x: *const f32, gamma: *const f32, beta: *const f32, eps: f32, out: *mut f32,
             r0: i32, r1: i32,
         );
+        pub fn buer_gemm_sme(
+            m: i32, n: i32, k: i32, a: *const f32, lda: i32, trans_a: i32, bp: *const f32, p0: i32, p1: i32, c: *mut f32, ldc: i32, alpha: f32, beta: f32,
+        ) -> i32;
+        pub fn buer_gemv_f16(k: i32, w: *const u16, x: *const f32, y: *mut f32, r0: i32, r1: i32);
+        pub fn buer_gemv_f32(k: i32, w: *const f32, x: *const f32, y: *mut f32, r0: i32, r1: i32);
         pub fn buer_softmax(n: i32, x: *const f32, out: *mut f32, r0: i32, r1: i32);
         pub fn buer_unary(op: i32, n: usize, x: *const f32, out: *mut f32);
     }
 }
 
-const NR: usize = 8;
+/// Panel width of packed B (shared by the NEON and SME kernels).
+const NR: usize = 32;
 
-/// Matrix B packed into 8-column panels, ready to be reused across many products.
+/// Whether to use the SME2 kernel: present on the CPU and not disabled with BUER_NO_SME=1.
+pub fn sme_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sysctl_flag("hw.optional.arm.FEAT_SME2") && std::env::var("BUER_NO_SME").map_or(true, |v| v != "1"))
+}
+
+fn sysctl_flag(name: &str) -> bool {
+    sysctl_int(name).map_or(false, |v| v != 0)
+}
+
+fn sysctl_int(name: &str) -> Option<usize> {
+    extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> i32;
+    }
+    let cname = std::ffi::CString::new(name).unwrap();
+    let mut v: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: v and len are valid for writes; no new value is set.
+    let ok = unsafe { sysctlbyname(cname.as_ptr(), &mut v as *mut i32 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 };
+    ok.then_some(v as usize)
+}
+
+/// Matrix B packed into 32-column panels, ready to be reused across many products.
 #[derive(Clone)]
 pub struct PackedB {
     pub k: usize,
@@ -78,6 +106,20 @@ impl PackedB {
     }
 }
 
+/// Below this many rows the outer-product kernel wastes most of each 16x16 product.
+const SME_MIN_ROWS: usize = 16;
+
+/// SME units are shared per CPU cluster, so a few threads saturate them (BUER_SME_THREADS).
+fn sme_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("BUER_SME_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| sysctl_int("hw.perflevel0.physicalcpu").unwrap_or(4)).max(1))
+}
+
+fn sme_pool() -> &'static rayon::ThreadPool {
+    static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    P.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(sme_threads()).thread_name(|i| format!("buer-sme-{i}")).build().expect("sme pool"))
+}
+
 #[derive(Clone, Copy)]
 struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
@@ -103,10 +145,13 @@ pub fn gemm_packed(m: usize, a: &[f32], lda: usize, trans_a: bool, b: &PackedB, 
     assert!(ldc >= n && if trans_a { lda >= m } else { lda >= k }, "gemm: bad leading dimension");
     let panels = n.div_ceil(NR);
     let flops = m * n * k;
-    let threads = rayon::current_num_threads().max(1);
-    let row_chunk = if flops < 1 << 18 { m } else { (m.div_ceil(threads * 2)).next_multiple_of(8).clamp(8, 128) };
+    let sme = m >= SME_MIN_ROWS && sme_enabled();
+    let threads = if sme { sme_threads() } else { rayon::current_num_threads().max(1) };
+    let row_unit = if sme { 32 } else { 8 };
+    let small = flops < 1 << 18;
+    let row_chunk = if small { m } else { (m.div_ceil(threads * 2)).next_multiple_of(row_unit).clamp(row_unit, if sme { 256 } else { 128 }) };
     let row_blocks = m.div_ceil(row_chunk);
-    let panel_chunk = if flops < 1 << 18 { panels } else { panels.div_ceil((threads * 4).div_ceil(row_blocks)).clamp(4, 64) };
+    let panel_chunk = if small { panels } else { panels.div_ceil((threads * 4).div_ceil(row_blocks)).clamp(1, 16) };
     let panel_blocks = panels.div_ceil(panel_chunk);
     let cp = SendPtr(c.as_mut_ptr());
     let run = |t: usize| {
@@ -119,7 +164,8 @@ pub fn gemm_packed(m: usize, a: &[f32], lda: usize, trans_a: bool, b: &PackedB, 
         let a_off = if trans_a { r0 } else { r0 * lda };
         // SAFETY: bounds were checked above; each task writes a disjoint rows×panels block of C.
         let rc = unsafe {
-            ffi::buer_gemm_packed(rows as i32, n as i32, k as i32, a.as_ptr().add(a_off), lda as i32, trans_a as i32,
+            let f = if sme { ffi::buer_gemm_sme } else { ffi::buer_gemm_packed };
+            f(rows as i32, n as i32, k as i32, a.as_ptr().add(a_off), lda as i32, trans_a as i32,
                 b.data.as_ptr(), p0 as i32, p1 as i32, cp.0.add(r0 * ldc), ldc as i32, alpha, beta)
         };
         assert_eq!(rc, 0, "gemm scratch allocation failed");
@@ -127,8 +173,87 @@ pub fn gemm_packed(m: usize, a: &[f32], lda: usize, trans_a: bool, b: &PackedB, 
     let tasks = row_blocks * panel_blocks;
     if tasks == 1 {
         run(0)
+    } else if sme {
+        sme_pool().install(|| (0..tasks).into_par_iter().for_each(run))
     } else {
         (0..tasks).into_par_iter().for_each(run)
+    }
+}
+
+/// `gemm_packed` on the calling thread only, for callers that parallelise at a coarser level.
+pub fn gemm_packed_serial(m: usize, a: &[f32], lda: usize, trans_a: bool, b: &PackedB, c: &mut [f32], ldc: usize, alpha: f32, beta: f32) {
+    let (n, k) = (b.n, b.k);
+    if m == 0 || n == 0 || k == 0 {
+        assert!(k != 0 || beta == 0.0, "gemm_packed_serial: k = 0 with beta");
+        return;
+    }
+    let a_need = if trans_a { (k - 1) * lda + m } else { (m - 1) * lda + k };
+    assert!(a.len() >= a_need && c.len() >= (m - 1) * ldc + n, "gemm_packed_serial: operand too small");
+    assert!(ldc >= n && if trans_a { lda >= m } else { lda >= k }, "gemm_packed_serial: bad leading dimension");
+    let sme = m >= SME_MIN_ROWS && sme_enabled();
+    // SAFETY: bounds checked above.
+    let rc = unsafe {
+        let f = if sme { ffi::buer_gemm_sme } else { ffi::buer_gemm_packed };
+        f(m as i32, n as i32, k as i32, a.as_ptr(), lda as i32, trans_a as i32, b.data.as_ptr(), 0, n.div_ceil(NR) as i32, c.as_mut_ptr(), ldc as i32, alpha, beta)
+    };
+    assert_eq!(rc, 0, "gemm scratch allocation failed");
+}
+
+/// Row-wise softmax in place on the calling thread.
+pub fn softmax_inplace_serial(rows: usize, n: usize, x: &mut [f32]) {
+    assert!(x.len() >= rows * n);
+    if rows > 0 && n > 0 {
+        // SAFETY: the C kernel reads each row fully before writing it, so in == out is fine.
+        let p = x.as_mut_ptr();
+        unsafe { ffi::buer_softmax(n as i32, p, p, 0, rows as i32) };
+    }
+}
+
+/// A weight W[n, k] (row-major, as stored by PyTorch Linear) for one-row products y = W·x,
+/// kept in its checkpoint precision: float16 weights stay float16 and are widened in registers.
+pub struct Gemv {
+    pub n: usize,
+    pub k: usize,
+    w: GemvData,
+}
+
+enum GemvData {
+    F16(Vec<u16>),
+    F32(Vec<f32>),
+}
+
+impl Gemv {
+    pub fn f16(n: usize, k: usize, bits: Vec<u16>) -> Gemv {
+        assert_eq!(bits.len(), n * k, "gemv: weight size");
+        Gemv { n, k, w: GemvData::F16(bits) }
+    }
+    pub fn f32(n: usize, k: usize, w: Vec<f32>) -> Gemv {
+        assert_eq!(w.len(), n * k, "gemv: weight size");
+        Gemv { n, k, w: GemvData::F32(w) }
+    }
+    /// y[n] = W·x (+ y when `accumulate`).
+    pub fn forward_into(&self, x: &[f32], y: &mut [f32]) {
+        assert!(x.len() >= self.k && y.len() >= self.n, "gemv: operand size");
+        const ROWS: usize = 64;
+        let yp = SendPtr(y.as_mut_ptr());
+        let k = self.k as i32;
+        let run = |c: usize| {
+            let yp = yp;
+            let (r0, r1) = ((c * ROWS) as i32, ((c + 1) * ROWS).min(self.n) as i32);
+            // SAFETY: sizes checked above; chunks write disjoint rows of y.
+            unsafe {
+                match &self.w {
+                    GemvData::F16(w) => ffi::buer_gemv_f16(k, w.as_ptr(), x.as_ptr(), yp.0, r0, r1),
+                    GemvData::F32(w) => ffi::buer_gemv_f32(k, w.as_ptr(), x.as_ptr(), yp.0, r0, r1),
+                }
+            }
+        };
+        let chunks = self.n.div_ceil(ROWS);
+        if self.n * self.k < 1 << 16 {
+            (0..chunks).for_each(run)
+        } else {
+            (0..chunks).into_par_iter().for_each(run)
+        }
     }
 }
 
@@ -276,6 +401,28 @@ mod tests {
     }
 
     #[test]
+    fn beta_alpha_on_both_kernels() {
+        // Shapes on both sides of SME_MIN_ROWS, with tails in rows, panels and k, and a padded ldc.
+        for &(m, n, k, ta) in &[(9, 10, 11, false), (16, 47, 3, false), (77, 70, 131, true), (300, 200, 257, false)] {
+            let a = rnd(m * k, 5);
+            let b = rnd(k * n, 6);
+            let at: Vec<f32> = (0..k * m).map(|i| a[(i % m) * k + i / m]).collect();
+            let ldc = n + 3;
+            let mut c: Vec<f32> = (0..m * ldc).map(|i| (i % 7) as f32).collect();
+            let before = c.clone();
+            let p = PackedB::new(k, n, &b, n, false);
+            gemm_packed(m, if ta { &at } else { &a }, if ta { m } else { k }, ta, &p, &mut c, ldc, 2.0, 0.5);
+            let r = sgemm_reference(m, n, k, &a, &b);
+            for i in 0..m {
+                for j in 0..ldc {
+                    let want = if j < n { 2.0 * r[i * n + j] + 0.5 * before[i * ldc + j] } else { before[i * ldc + j] };
+                    assert!((c[i * ldc + j] - want).abs() < 1e-4 * (k as f32).sqrt(), "{m}x{n}x{k} at {i},{j}: {} vs {want}", c[i * ldc + j]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn beta_accumulates() {
         let (m, n, k) = (9, 10, 11);
         let a = rnd(m * k, 5);
@@ -285,6 +432,54 @@ mod tests {
         gemm_packed(m, &a, k, false, &p, &mut c, n, 2.0, 1.0);
         let r = sgemm_reference(m, n, k, &a, &b);
         assert!(c.iter().zip(&r).all(|(x, y)| (x - (2.0 * y + 1.0)).abs() < 1e-4));
+    }
+
+    #[test]
+    fn vector_exp_is_accurate() {
+        let x: Vec<f32> = (0..200_001).map(|i| -100.0 + i as f32 * 0.00095).chain([f32::NEG_INFINITY, -87.0, 0.0, 88.5, 1e-8]).collect();
+        let y = unary(Unary::Exp, &x);
+        for (&a, &b) in x.iter().zip(&y) {
+            let want = (a as f64).exp();
+            if want < 1.2e-38 {
+                assert!(b.abs() < 1.2e-38 || ((b as f64 - want).abs() / want) < 1e-6, "exp({a}) = {b}, want {want}");
+            } else if want > f32::MAX as f64 {
+                assert!(b.is_infinite() || b > 3e38, "exp({a}) = {b}");
+            } else {
+                assert!(((b as f64 - want) / want).abs() < 2.5e-7, "exp({a}) = {b}, want {want}");
+            }
+        }
+        // A fully masked softmax row stays finite (zeros), a normal one sums to 1.
+        let s = softmax(2, 3, &[f32::NEG_INFINITY; 3].iter().chain(&[1.0, 2.0, 3.0]).cloned().collect::<Vec<_>>());
+        assert_eq!(&s[..3], &[0.0; 3]);
+        assert!((s[3..].iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gemv_matches_reference() {
+        let (n, k) = (77, 1283);
+        let w = rnd(n * k, 11);
+        let x = rnd(k, 12);
+        let want: Vec<f32> = (0..n).map(|r| (0..k).map(|i| w[r * k + i] * x[i]).sum()).collect();
+        let mut y = vec![0f32; n];
+        Gemv::f32(n, k, w.clone()).forward_into(&x, &mut y);
+        assert!(y.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4));
+        // float16 weights: exact halves of the f32 ones (values chosen representable).
+        let wh: Vec<f32> = w.iter().map(|v| (v * 1024.0).round() / 1024.0).collect();
+        let bits: Vec<u16> = wh.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        let want: Vec<f32> = (0..n).map(|r| (0..k).map(|i| wh[r * k + i] * x[i]).sum()).collect();
+        Gemv::f16(n, k, bits).forward_into(&x, &mut y);
+        assert!(y.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {:?}", &y[..3], &want[..3]);
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        // Only for values with few mantissa bits and |v| in the normal half range.
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        if v == 0.0 {
+            return sign;
+        }
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
     }
 
     #[test]

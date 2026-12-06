@@ -5,6 +5,7 @@ pub mod config;
 pub mod cron;
 pub mod formula;
 pub mod journal;
+pub mod lfm;
 pub mod llm;
 pub mod prompts;
 pub mod tools;

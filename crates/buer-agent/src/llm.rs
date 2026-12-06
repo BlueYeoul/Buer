@@ -95,6 +95,15 @@ fn default_timeout() -> u64 {
     600
 }
 
+/// A client for a model config: `lfm:` URLs go to the local LFM daemon, others are OpenAI-compatible.
+pub fn client_for(cfg: &ModelConfig) -> std::sync::Arc<dyn Llm> {
+    if crate::lfm::is_lfm_url(&cfg.base_url) {
+        std::sync::Arc::new(crate::lfm::LfmClient::new(cfg.clone()))
+    } else {
+        std::sync::Arc::new(OpenAiClient::new(cfg.clone()))
+    }
+}
+
 pub trait Llm: Send + Sync {
     fn chat(&self, messages: &[Message], tools: &[Value], on_text: &mut dyn FnMut(&str)) -> Result<Reply>;
     fn name(&self) -> String;

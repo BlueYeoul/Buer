@@ -14,8 +14,10 @@ const N_FFT: usize = 400;
 const HOP: usize = 160;
 const CHUNK_SAMPLES: usize = 480_000;
 
+/// A linear layer: packed for many-row products, a GEMV weight for one-row (decoder) steps, or both.
 struct Linear {
-    w: PackedB,
+    w: Option<PackedB>,
+    v: Option<k::Gemv>,
     b: Option<Vec<f32>>,
 }
 
@@ -24,19 +26,37 @@ impl Linear {
         let (s, w) = st.get(&format!("{name}.weight"))?;
         ensure!(s.len() == 2, "{name}: weight rank");
         let b = if bias && st.contains(&format!("{name}.bias")) { Some(st.get(&format!("{name}.bias"))?.1) } else { None };
-        Ok(Linear { w: PackedB::new(s[1], s[0], &w, s[1], true), b })
+        Ok(Linear { w: Some(PackedB::new(s[1], s[0], &w, s[1], true)), v: None, b })
+    }
+    /// Only ever applied to one row at a time (decoder steps).
+    fn load_gemv(st: &SafeTensors, name: &str, bias: bool) -> Result<Linear> {
+        let b = if bias && st.contains(&format!("{name}.bias")) { Some(st.get(&format!("{name}.bias"))?.1) } else { None };
+        Ok(Linear { w: None, v: Some(st.gemv(&format!("{name}.weight"))?), b })
     }
     /// y[rows, out] = x[rows, in] · Wᵀ + b
     fn forward(&self, x: &[f32], rows: usize) -> Vec<f32> {
-        let n = self.w.n;
+        let (Some(w), true) = (&self.w, rows > 1 || self.v.is_none()) else {
+            let v = self.v.as_ref().expect("linear has no weights");
+            let mut y = vec![0f32; rows * v.n];
+            for r in 0..rows {
+                v.forward_into(&x[r * v.k..(r + 1) * v.k], &mut y[r * v.n..(r + 1) * v.n]);
+                if let Some(b) = &self.b {
+                    for (y, b) in y[r * v.n..(r + 1) * v.n].iter_mut().zip(b) {
+                        *y += b;
+                    }
+                }
+            }
+            return y;
+        };
+        let n = w.n;
         let mut y = vec![0f32; rows * n];
         if let Some(b) = &self.b {
             for r in 0..rows {
                 y[r * n..(r + 1) * n].copy_from_slice(b);
             }
-            k::gemm_packed(rows, x, self.w.k, false, &self.w, &mut y, n, 1.0, 1.0);
+            k::gemm_packed(rows, x, w.k, false, w, &mut y, n, 1.0, 1.0);
         } else {
-            k::gemm_packed(rows, x, self.w.k, false, &self.w, &mut y, n, 1.0, 0.0);
+            k::gemm_packed(rows, x, w.k, false, w, &mut y, n, 1.0, 0.0);
         }
         y
     }
@@ -66,6 +86,17 @@ struct Attention {
 impl Attention {
     fn load(st: &SafeTensors, p: &str) -> Result<Attention> {
         Ok(Attention { q: Linear::load(st, &format!("{p}.q_proj"), true)?, k: Linear::load(st, &format!("{p}.k_proj"), false)?, v: Linear::load(st, &format!("{p}.v_proj"), true)?, o: Linear::load(st, &format!("{p}.out_proj"), true)? })
+    }
+    /// Decoder attention: queries and output run one token at a time; cross-attention keys and
+    /// values are computed once over all audio frames, so they stay packed.
+    fn load_decoder(st: &SafeTensors, p: &str, cross: bool) -> Result<Attention> {
+        let kv = |name: &str, bias: bool| if cross { Linear::load(st, name, bias) } else { Linear::load_gemv(st, name, bias) };
+        Ok(Attention {
+            q: Linear::load_gemv(st, &format!("{p}.q_proj"), true)?,
+            k: kv(&format!("{p}.k_proj"), false)?,
+            v: kv(&format!("{p}.v_proj"), true)?,
+            o: Linear::load_gemv(st, &format!("{p}.out_proj"), true)?,
+        })
     }
 }
 
@@ -209,7 +240,7 @@ pub struct Whisper {
     enc_layers: Vec<EncoderLayer>,
     enc_ln: Norm,
     tok_emb: Vec<f32>,
-    logits: PackedB,
+    logits: k::Gemv,
     dec_pos: Vec<f32>,
     dec_layers: Vec<DecoderLayer>,
     dec_ln: Norm,
@@ -270,7 +301,16 @@ fn hann(n: usize) -> Vec<f32> {
 
 impl Whisper {
     pub fn load(dir: impl AsRef<Path>) -> Result<Whisper> {
-        let dir = dir.as_ref().to_path_buf();
+        let t = std::time::Instant::now();
+        let w = Whisper::load_inner(dir.as_ref());
+        if buer_onnx::profiling() {
+            eprintln!("[profile] whisper load {:.0}ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        w
+    }
+
+    fn load_inner(dir: &Path) -> Result<Whisper> {
+        let dir = dir.to_path_buf();
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).context("config.json")?)?;
         let pre: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("preprocessor_config.json")).context("preprocessor_config.json")?)?;
         let d = cfg["d_model"].as_u64().context("d_model")? as usize;
@@ -316,22 +356,18 @@ impl Whisper {
                 let p = format!("model.decoder.layers.{i}");
                 Ok(DecoderLayer {
                     ln1: Norm::load(&st, &format!("{p}.self_attn_layer_norm"))?,
-                    self_attn: Attention::load(&st, &format!("{p}.self_attn"))?,
+                    self_attn: Attention::load_decoder(&st, &format!("{p}.self_attn"), false)?,
                     ln2: Norm::load(&st, &format!("{p}.encoder_attn_layer_norm"))?,
-                    cross: Attention::load(&st, &format!("{p}.encoder_attn"))?,
+                    cross: Attention::load_decoder(&st, &format!("{p}.encoder_attn"), true)?,
                     ln3: Norm::load(&st, &format!("{p}.final_layer_norm"))?,
-                    fc1: Linear::load(&st, &format!("{p}.fc1"), true)?,
-                    fc2: Linear::load(&st, &format!("{p}.fc2"), true)?,
+                    fc1: Linear::load_gemv(&st, &format!("{p}.fc1"), true)?,
+                    fc2: Linear::load_gemv(&st, &format!("{p}.fc2"), true)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let (ts, tok_emb) = st.get("model.decoder.embed_tokens.weight")?;
-        let logits = if st.contains("proj_out.weight") {
-            let (s, w) = st.get("proj_out.weight")?;
-            PackedB::new(s[1], s[0], &w, s[1], true)
-        } else {
-            PackedB::new(ts[1], ts[0], &tok_emb, ts[1], true)
-        };
+        let logits = st.gemv(if st.contains("proj_out.weight") { "proj_out.weight" } else { "model.decoder.embed_tokens.weight" })?;
+        let _ = &ts;
         Ok(Whisper {
             d,
             heads,
@@ -396,14 +432,28 @@ impl Whisper {
         let kk = a.k.forward(x, t);
         let vv = a.v.forward(x, t);
         let mut out = vec![0f32; t * d];
-        for hi in 0..h {
-            let kp = PackedB::new(hd, t, &kk[hi * hd..], d, true);
-            let mut s = vec![0f32; t * t];
-            k::gemm_packed(t, &q[hi * hd..], d, false, &kp, &mut s, t, 1.0, 0.0);
-            let p = k::softmax(t, t, &s);
-            let vp = PackedB::new(t, hd, &vv[hi * hd..], d, false);
-            k::gemm_packed(t, &p, t, false, &vp, &mut out[hi * hd..], d, 1.0, 0.0);
-        }
+        // Pack each head's Kᵀ and V once, then run every (head, query block) independently:
+        // a block's scores (BLK×t) stay in cache instead of a t×t matrix per head.
+        let packs: Vec<(PackedB, PackedB)> = (0..h)
+            .into_par_iter()
+            .map(|hi| (PackedB::new(hd, t, &kk[hi * hd..], d, true), PackedB::new(t, hd, &vv[hi * hd..], d, false)))
+            .collect();
+        const BLK: usize = 64;
+        let blocks = t.div_ceil(BLK);
+        let optr = SendPtr(out.as_mut_ptr());
+        (0..h * blocks).into_par_iter().for_each(|job| {
+            let optr = optr;
+            let (hi, bi) = (job / blocks, job % blocks);
+            let r0 = bi * BLK;
+            let rows = BLK.min(t - r0);
+            let (kp, vp) = &packs[hi];
+            let mut s = vec![0f32; rows * t];
+            k::gemm_packed_serial(rows, &q[r0 * d + hi * hd..], d, false, kp, &mut s, t, 1.0, 0.0);
+            k::softmax_inplace_serial(rows, t, &mut s);
+            // SAFETY: this job alone writes rows r0..r0+rows, columns hi·hd..(hi+1)·hd of `out`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(optr.0.add(r0 * d + hi * hd), (rows - 1) * d + hd) };
+            k::gemm_packed_serial(rows, &s, t, false, vp, dst, d, 1.0, 0.0);
+        });
         a.o.forward(&out, t)
     }
 
@@ -417,16 +467,35 @@ impl Whisper {
         for (v, p) in x.iter_mut().zip(&self.enc_pos) {
             *v += p;
         }
+        let prof = buer_onnx::profiling();
+        let mut tm = [0f64; 4]; // attention, fc1, gelu, fc2
+        let mut lap = |i: usize, s: std::time::Instant| {
+            if prof {
+                tm[i] += s.elapsed().as_secs_f64();
+            }
+        };
         for l in &self.enc_layers {
+            let s = std::time::Instant::now();
             let a = self.self_attention(&l.attn, &l.ln1.forward(&x, t), t);
             for (v, a) in x.iter_mut().zip(&a) {
                 *v += a;
             }
-            let hdn = k::unary(k::Unary::Gelu, &l.fc1.forward(&l.ln2.forward(&x, t), t));
+            lap(0, s);
+            let s = std::time::Instant::now();
+            let h1 = l.fc1.forward(&l.ln2.forward(&x, t), t);
+            lap(1, s);
+            let s = std::time::Instant::now();
+            let hdn = k::unary(k::Unary::Gelu, &h1);
+            lap(2, s);
+            let s = std::time::Instant::now();
             let f = l.fc2.forward(&hdn, t);
             for (v, f) in x.iter_mut().zip(&f) {
                 *v += f;
             }
+            lap(3, s);
+        }
+        if prof {
+            eprintln!("[profile] encoder attention {:.0}ms fc1 {:.0}ms gelu {:.0}ms fc2 {:.0}ms", tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, tm[3] * 1e3);
         }
         Ok((t, self.enc_ln.forward(&x, t)))
     }
@@ -469,7 +538,7 @@ impl Whisper {
         }
         let x = self.dec_ln.forward(&last, 1);
         let mut logits = vec![0f32; self.logits.n];
-        k::gemm_packed(1, &x, d, false, &self.logits, &mut logits, self.logits.n, 1.0, 0.0);
+        self.logits.forward_into(&x, &mut logits);
         Ok(logits)
     }
 
@@ -496,7 +565,9 @@ impl Whisper {
     }
 
     fn decode_window(&self, mel: &[f32], opts: &DecodeOptions) -> Result<Transcript> {
+        let t0 = std::time::Instant::now();
         let (frames, enc) = self.encode(mel)?;
+        let t_enc = t0.elapsed();
         let language = match &opts.language {
             Some(l) => l.clone(),
             None => self.detect_language(&enc, frames)?.0,
@@ -537,6 +608,9 @@ impl Whisper {
             }
             logits = self.decode_step(&mut cache, &[next])?;
         }
+        if buer_onnx::profiling() {
+            eprintln!("[profile] whisper encode {:.0}ms, decode {} tokens {:.0}ms", t_enc.as_secs_f64() * 1e3, out.len(), (t0.elapsed() - t_enc).as_secs_f64() * 1e3);
+        }
         Ok(Transcript { text: self.tokens.decode(&out).trim().to_string(), language, tokens: out })
     }
 
@@ -552,7 +626,11 @@ impl Whisper {
             if chunk.len() < SAMPLE_RATE as usize / 10 {
                 continue;
             }
+            let tm = std::time::Instant::now();
             let mel = self.log_mel(chunk);
+            if buer_onnx::profiling() {
+                eprintln!("[profile] whisper log-mel {:.0}ms", tm.elapsed().as_secs_f64() * 1e3);
+            }
             let t = self.decode_window(&mel, &DecodeOptions { language: language.clone(), ..opts.clone() })?;
             language = Some(t.language.clone());
             texts.push(t.text);
@@ -567,6 +645,11 @@ impl Clone for DecodeOptions {
         DecodeOptions { language: self.language.clone(), translate: self.translate, max_tokens: self.max_tokens }
     }
 }
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f32);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
 
 struct DecoderCache {
     k: Vec<Vec<f32>>,

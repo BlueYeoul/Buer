@@ -27,6 +27,109 @@ pub struct Model {
     packed: HashMap<usize, Arc<PackedB>>,
 }
 
+/// Replace erf-based GELU written out as elementwise ops with one `Gelu` node:
+/// y = x·0.5·(1 + erf(x/√2)) in its common orders (Div by √2 or Mul by 1/√2; the 0.5 applied
+/// to x first or to the product last). Every intermediate must have exactly one reader.
+fn fuse_gelu(nodes: &mut Vec<Node>, constants: &HashMap<String, Tensor>, outputs: &[String]) -> usize {
+    let scalar = |name: &str| -> Option<f32> {
+        let t = constants.get(name)?;
+        (t.numel() == 1).then(|| t.as_f32().ok().map(|v| v[0])).flatten()
+    };
+    let near = |v: Option<f32>, want: f32| v.map_or(false, |v| (v - want).abs() < 1e-4 * want.abs().max(1.0));
+    let mut readers: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        for x in &n.inputs {
+            readers.entry(x.clone()).or_default().push(i);
+        }
+    }
+    let only = |v: &str| -> Option<usize> {
+        if outputs.iter().any(|o| o == v) {
+            return None;
+        }
+        match readers.get(v).map(|r| r.as_slice()) {
+            Some([one]) => Some(*one),
+            _ => None,
+        }
+    };
+    let producer: HashMap<String, usize> = nodes.iter().enumerate().flat_map(|(i, n)| n.outputs.iter().map(move |o| (o.clone(), i))).collect();
+    let other = |n: &Node, v: &str| -> Option<String> {
+        match n.inputs.as_slice() {
+            [a, b] if a == v => Some(b.clone()),
+            [a, b] if b == v => Some(a.clone()),
+            _ => None,
+        }
+    };
+    let mut remove = HashSet::new();
+    let mut fused = 0;
+    for e in 0..nodes.len() {
+        if nodes[e].op != "Erf" {
+            continue;
+        }
+        let pat = (|| {
+            // scale: x / √2 or x · (1/√2)
+            let s = *producer.get(&nodes[e].inputs[0])?;
+            let sn = &nodes[s];
+            let x = match sn.op.as_str() {
+                "Div" if near(scalar(&sn.inputs[1]), std::f32::consts::SQRT_2) => sn.inputs[0].clone(),
+                "Mul" => {
+                    let (a, b) = (&sn.inputs[0], &sn.inputs[1]);
+                    if near(scalar(b), std::f32::consts::FRAC_1_SQRT_2) { a.clone() } else if near(scalar(a), std::f32::consts::FRAC_1_SQRT_2) { b.clone() } else { return None }
+                }
+                _ => return None,
+            };
+            only(&sn.outputs[0])?;
+            // 1 + erf
+            let ad = only(&nodes[e].outputs[0])?;
+            if nodes[ad].op != "Add" || !near(scalar(&other(&nodes[ad], &nodes[e].outputs[0])?), 1.0) {
+                return None;
+            }
+            let m1 = only(&nodes[ad].outputs[0])?;
+            if nodes[m1].op != "Mul" {
+                return None;
+            }
+            let lhs = other(&nodes[m1], &nodes[ad].outputs[0])?;
+            if lhs == x {
+                // (x · (1+erf)) · 0.5
+                let m2 = only(&nodes[m1].outputs[0])?;
+                if nodes[m2].op != "Mul" || !near(scalar(&other(&nodes[m2], &nodes[m1].outputs[0])?), 0.5) {
+                    return None;
+                }
+                return Some((x, vec![s, e, ad, m1], m2));
+            }
+            // (x · 0.5) · (1+erf)
+            let h = *producer.get(&lhs)?;
+            let hn = &nodes[h];
+            if hn.op == "Mul" && other(hn, &x).map_or(false, |c| near(scalar(&c), 0.5)) && only(&hn.outputs[0]).is_some() {
+                return Some((x, vec![s, e, ad, h], m1));
+            }
+            None
+        })();
+        if let Some((x, dead, last)) = pat {
+            if dead.iter().chain([&last]).any(|i| remove.contains(i)) {
+                continue;
+            }
+            remove.extend(dead);
+            let n = &mut nodes[last];
+            n.op = "Gelu".into();
+            n.inputs = vec![x];
+            n.attrs.clear();
+            fused += 1;
+        }
+    }
+    let mut i = 0;
+    nodes.retain(|_| {
+        i += 1;
+        !remove.contains(&(i - 1))
+    });
+    fused
+}
+
+/// True when BUER_PROFILE=1: models print per-op timings.
+pub fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BUER_PROFILE").map_or(false, |v| v == "1"))
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Profile {
     pub by_op: HashMap<String, (usize, f64)>,
@@ -66,6 +169,10 @@ impl Model {
                 nodes.push(node);
             }
         }
+        let fused = fuse_gelu(&mut nodes, &constants, &g.outputs);
+        if profiling() && fused > 0 {
+            eprintln!("[profile] {name}: fused {fused} GELU subgraphs");
+        }
         // Drop constants nobody reads any more.
         let mut used: HashSet<String> = nodes.iter().flat_map(|n| n.inputs.iter().cloned()).collect();
         used.extend(g.outputs.iter().cloned());
@@ -86,6 +193,15 @@ impl Model {
                         let tb = n.int("transB", 0) != 0;
                         let (kk, nn) = if tb { (b.shape[1], b.shape[0]) } else { (b.shape[0], b.shape[1]) };
                         packed.insert(i, Arc::new(PackedB::new(kk, nn, b.as_f32()?, b.shape[1], tb)));
+                    }
+                }
+                "Conv" => {
+                    // Dense 1-D conv weights [O, C/g·K] become the right-hand side of colᵀ·Wᵀ.
+                    if let Some(w) = n.inputs.get(1).and_then(|w| constants.get(w)) {
+                        if w.rank() == 3 && n.int("group", 1) == 1 {
+                            let (o, rows) = (w.shape[0], w.shape[1] * w.shape[2]);
+                            packed.insert(i, Arc::new(PackedB::new(rows, o, w.as_f32()?, rows, true)));
+                        }
                     }
                 }
                 _ => {}
@@ -112,8 +228,16 @@ impl Model {
         self.nodes.len()
     }
 
+    /// Run the graph. With BUER_PROFILE=1 the time per op type is printed to stderr.
     pub fn run(&self, feeds: &[(&str, Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_profiled(feeds, None)
+        if !profiling() {
+            return self.run_profiled(feeds, None);
+        }
+        let mut p = Profile::default();
+        let t = Instant::now();
+        let out = self.run_profiled(feeds, Some(&mut p));
+        eprintln!("[profile] {} {:.1}ms\n{}", self.name, t.elapsed().as_secs_f64() * 1e3, p.report());
+        out
     }
 
     pub fn run_profiled(&self, feeds: &[(&str, Tensor)], mut profile: Option<&mut Profile>) -> Result<Vec<Tensor>> {
@@ -140,7 +264,17 @@ impl Model {
             let outs = ops::run(node, &ins, self.packed.get(&i).map(|p| p.as_ref()))
                 .with_context(|| format!("{}: node {} ({}) inputs {:?}", self.name, node.name, node.op, ins.iter().map(|t| t.as_ref().map(|t| t.shape.clone())).collect::<Vec<_>>()))?;
             if let (Some(p), Some(s)) = (profile.as_deref_mut(), start) {
-                let e = p.by_op.entry(node.op.clone()).or_default();
+                let key = if node.op == "Conv" {
+                    let w = ins.get(1).and_then(|t| t.as_ref()).map(|t| t.shape.clone()).unwrap_or_default();
+                    let x = ins.first().and_then(|t| t.as_ref()).map(|t| t.shape.clone()).unwrap_or_default();
+                    format!("Conv{:?}x{:?}g{}", w, x.get(2), node.int("group", 1))
+                } else if matches!(node.op.as_str(), "Mul" | "Add" | "Sub" | "Div") {
+                    let sh: Vec<_> = ins.iter().map(|t| t.as_ref().map(|t| t.shape.clone()).unwrap_or_default()).collect();
+                    format!("{}{:?}", node.op, sh)
+                } else {
+                    node.op.clone()
+                };
+                let e = p.by_op.entry(key).or_default();
                 e.0 += 1;
                 e.1 += s.elapsed().as_secs_f64();
             }

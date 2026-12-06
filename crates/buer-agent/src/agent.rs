@@ -2,7 +2,7 @@
 //! and crash isolation for tools.
 
 use crate::config::SubagentSpec;
-use crate::llm::{Llm, Message, OpenAiClient, Reply, ToolCall};
+use crate::llm::{Llm, Message, Reply, ToolCall};
 use crate::prompts;
 use crate::tools::{self, clip, AgentState, Cx, Event, Runtime, Tool, ToolOutput};
 use anyhow::{bail, Result};
@@ -46,7 +46,7 @@ impl Agent {
             .filter(|t| if spec.tools.is_empty() { t.name() != "task" || depth < MAX_DEPTH } else { spec.tools.iter().any(|n| n == t.name()) && (t.name() != "task" || depth < MAX_DEPTH) })
             .collect();
         let llm: Arc<dyn Llm> = match &spec.model {
-            Some(m) => Arc::new(OpenAiClient::new(m.clone())),
+            Some(m) => crate::llm::client_for(m),
             None => rt.llm.clone(),
         };
         let system = format!("{}\n\nWorking directory: {}\nDate: {}", spec.prompt, rt.cwd.display(), chrono::Local::now().format("%Y-%m-%d %H:%M"));
