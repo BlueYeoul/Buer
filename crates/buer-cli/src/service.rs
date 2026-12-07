@@ -160,8 +160,28 @@ pub fn install(cfg: &Config, with_discord: bool) -> Result<()> {
     } else if with_discord {
         println!("· Discord is not set up yet: `buer discord setup` adds the bot to the service");
     }
+    for w in external_paths(cfg) {
+        println!("! {w}");
+    }
     println!("  logs: {}", cfg.home.join("logs").display());
     Ok(())
+}
+
+/// Model commands that live on an external volume: at login launchd may start before the
+/// volume is mounted, and macOS holds a background process at the first read of a removable
+/// volume until someone answers its dialog. Copy those programs to the internal disk.
+pub fn external_paths(cfg: &Config) -> Vec<String> {
+    let Ok(b) = std::fs::read(cfg.home.join("models.json")) else { return vec![] };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else { return vec![] };
+    let mut out = vec![];
+    for m in v["models"].as_array().into_iter().flatten().filter(|m| m["enabled"].as_bool().unwrap_or(true)) {
+        let b = &m["backend"];
+        let paths = b["cmd"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).chain(b["cwd"].as_str());
+        for p in paths.filter(|p| p.starts_with("/Volumes/")) {
+            out.push(format!("{}: {p} is on an external volume; the background service may wait on a macOS dialog for it, or start before it is mounted. Copy it to the internal disk and update ~/.buer/models.json.", m["name"].as_str().unwrap_or("?")));
+        }
+    }
+    out
 }
 
 pub fn print_status(cfg: &Config) {
@@ -175,6 +195,9 @@ pub fn print_status(cfg: &Config) {
         println!("{what}  {s}");
     }
     println!("logs     {}", cfg.home.join("logs").display());
+    for w in external_paths(cfg) {
+        println!("! {w}");
+    }
 }
 
 pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {

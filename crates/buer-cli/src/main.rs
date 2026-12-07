@@ -493,10 +493,22 @@ fn cmd_daemon(cfg: Config) -> Result<()> {
     let pidfile = cfg.home.join("daemon.pid");
     std::fs::write(&pidfile, std::process::id().to_string())?;
     eprintln!("buer daemon: watching {} (pid {})", cfg.home.join("cron.json").display(), std::process::id());
-    match models::start(&cfg) {
-        Ok(Some(s)) => eprintln!("buer daemon: model scheduler up ({}; budget {} MB)", s.names().join(", "), s.budget() >> 20),
-        Ok(None) => eprintln!("buer daemon: model scheduler already running elsewhere"),
-        Err(e) => eprintln!("buer daemon: model scheduler failed: {e:#}"),
+    // The daemon hosts the model scheduler. If another copy runs (started by hand or by a
+    // model call before the daemon came up), it takes over as soon as that one goes away.
+    let start_models = |cfg: &Config| match models::start(cfg) {
+        Ok(Some(s)) => {
+            eprintln!("buer daemon: model scheduler up ({}; budget {} MB)", s.names().join(", "), s.budget() >> 20);
+            Some(s)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("buer daemon: model scheduler failed: {e:#}");
+            None
+        }
+    };
+    let mut sched = start_models(&cfg);
+    if sched.is_none() {
+        eprintln!("buer daemon: model scheduler already running elsewhere; taking over when it stops");
     }
     let journal = Journal::new(cfg.home.join("journal"));
     loop {
@@ -521,6 +533,9 @@ fn cmd_daemon(cfg: Config) -> Result<()> {
                 }
             }
             Err(e) => eprintln!("scheduler error: {e:#}"),
+        }
+        if sched.is_none() && !models::running(&cfg) {
+            sched = start_models(&cfg);
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
