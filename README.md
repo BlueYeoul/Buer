@@ -24,11 +24,40 @@ The main model is a local OpenAI-compatible server (Qwen at `http://127.0.0.1:23
 
 ## Install
 
+On a Mac with Apple silicon and macOS 14 or later:
+
 ```bash
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/BlueYeoul/Buer/main/install.sh | zsh
 ```
 
-The script installs `buer` into `~/.local/bin`. The macOS helper `buer-mac` goes in `~/Applications/Buer.app`, with a link in `~/.local/bin`. The Supertonic-3 weights go in `models/supertonic-3` (`hf download Supertone/supertonic-3`). Whisper weights come from the Hugging Face cache (`openai/whisper-large-v3-turbo`).
+While the repository is private, fetch the script through the GitHub CLI instead:
+
+```bash
+gh api repos/BlueYeoul/Buer/contents/install.sh -H "Accept: application/vnd.github.raw" | zsh
+```
+
+From a checkout, run `./install.sh`. What the installer does:
+
+- **Binaries:** it uses the prebuilt release (`buer-macos-arm64.tar.gz`) when there is one.
+  Otherwise it builds from source and installs Rust with rustup if it is missing. Building
+  needs the Xcode command line tools.
+- **Placement:** `buer` goes in `~/.local/bin` and the macOS helper in
+  `~/Applications/Buer.app`.
+- **Start at login:** `buer service install` keeps `buer daemon` (scheduled jobs, and the
+  model scheduler that loads Qwen) and the Discord bot running across reboots and crashes.
+  Add `--no-service` to skip it.
+- **Voice models:** `--models` downloads the Supertonic-3 TTS and Whisper STT weights. Without
+  it, put Supertonic-3 in `~/.buer/models/supertonic-3`; Whisper comes from the Hugging Face
+  cache (`openai/whisper-large-v3-turbo`).
+- **Re-running** updates in place. An unchanged reinstall leaves the running service and the
+  macOS permissions alone.
+
+Run it again to update. `scripts/release.sh --publish` builds and uploads a release.
+
+```bash
+buer service status     # daemon and Discord bot: running?
+buer service uninstall  # stop starting at login
+```
 
 Then grant the permissions and choose the approvals:
 

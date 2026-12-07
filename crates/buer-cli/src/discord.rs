@@ -289,6 +289,11 @@ pub fn run_bot(cfg: Config) -> Result<()> {
     if cfg.discord.allowed_users.is_empty() {
         bail!("no owner configured: run `buer discord allow <your Discord user ID>` first (Buer only acts for allowed users)");
     }
+    // One bot per home: a second copy would answer every message twice.
+    if let Some(pid) = bot_pid(&cfg).filter(|p| *p as u32 != std::process::id()) {
+        bail!("another Buer Discord bot already runs (pid {pid}); `buer discord stop` stops it");
+    }
+    std::fs::write(cfg.home.join("discord.pid"), std::process::id().to_string())?;
     let token = token(&cfg)?;
     let rest = Arc::new(Rest::new(&token));
     let me = rest.me().context("check the bot token")?;

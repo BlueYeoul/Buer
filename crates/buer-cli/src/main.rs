@@ -2,6 +2,7 @@
 
 mod discord;
 mod models;
+mod service;
 mod setup;
 mod tui;
 mod voice;
@@ -34,6 +35,7 @@ USAGE
                                memory-budgeted model loading (see `buer models help`)
   buer cron list | add NAME \"SCHEDULE\" \"PROMPT\" [--speak] | rm ID | pause ID | resume ID | run ID
   buer discord                 run the Discord bot (owner-only; see `buer discord help`)
+  buer service install         start buer daemon (and the Discord bot) at login; uninstall | status
   buer setup                   macOS permissions (one grant for Buer.app), approvals, writable folders
   buer doctor                  check model server, helper, permissions and speech models
   buer tools                   list the agent's tools
@@ -537,7 +539,7 @@ const DISCORD_HELP: &str = "buer discord — talk to Buer from Discord
 
   buer discord                 run the bot (keep it running, like `buer daemon`)
   buer discord setup           guided setup: token, owner, intent check, invite, start
-  buer discord start | stop    run the bot in the background (log ~/.buer/logs/discord.log)
+  buer discord start | stop    run the bot in the background and at every login (or stop that)
   buer discord token           read the bot token from stdin and store it (mode 600)
   buer discord allow USER_ID   let this Discord user give instructions (your own ID)
   buer discord deny USER_ID    remove a user
@@ -571,33 +573,21 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new(std::env::var("BUER_OPEN").unwrap_or_else(|_| "open".into())).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
-/// Run the bot in the background, detached from this terminal (log in logs/discord.log).
-fn discord_start(cfg: &Config) -> Result<i32> {
-    if let Some(pid) = discord::bot_pid(cfg) {
-        println!("the Discord bot is already running (pid {pid})");
-        return Ok(pid);
+/// Run the bot as a launchd agent: in the background now, at every login, and again if it exits.
+fn discord_start(cfg: &Config) -> Result<()> {
+    service::install_discord(cfg)?;
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(8) {
+        if let Some(Some(pid)) = service::state(service::DISCORD) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if service::state(service::DISCORD) == Some(Some(pid)) {
+                println!("the Discord bot runs in the background (pid {pid}) and starts again at login; log: {}", cfg.home.join("logs/discord.log").display());
+                return Ok(());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
-    let logs = cfg.home.join("logs");
-    std::fs::create_dir_all(&logs)?;
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("discord.log"))?;
-    use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(std::env::current_exe()?)
-        .args(["discord", "run"])
-        .env("BUER_HOME", &cfg.home)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .context("start the Discord bot")?;
-    let pid = child.id() as i32;
-    std::fs::write(cfg.home.join("discord.pid"), pid.to_string())?;
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    if discord::bot_pid(cfg).is_none() {
-        bail!("the bot exited at once; see {}", logs.join("discord.log").display());
-    }
-    println!("the Discord bot runs in the background (pid {pid}); log: {}", logs.join("discord.log").display());
-    Ok(pid)
+    bail!("the Discord bot did not stay up; see {}", cfg.home.join("logs/discord.log").display())
 }
 
 /// `buer discord setup`: everything but what needs the user's Discord account. The token goes
@@ -672,7 +662,9 @@ fn discord_setup(cfg: &Config) -> Result<()> {
     println!("2. Add the bot to a server (optional; DMs work without it). The invite page opens:\n   {invite}");
     open_url(&invite);
 
-    discord_start(cfg)?;
+    // allowed_users changed above: read the config again before starting
+    let cfg = Config::load_from(&cfg.home)?;
+    discord_start(&cfg)?;
     println!("\nDone. Send the bot a DM, or mention @{} in your server. `buer discord stop` stops it.", me["username"].as_str().unwrap_or("Buer"));
     Ok(())
 }
@@ -721,22 +713,16 @@ fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
             Ok(())
         }
         "setup" => discord_setup(&cfg),
-        "start" => {
-            discord_start(&cfg)?;
+        "start" => discord_start(&cfg),
+        "stop" => {
+            let had = service::uninstall_discord()?;
+            if let Some(pid) = discord::bot_pid(&cfg) {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            let _ = std::fs::remove_file(cfg.home.join("discord.pid"));
+            println!("{}", if had { "stopped the Discord bot; it no longer starts at login (`buer discord start` turns it back on)" } else { "stopped the Discord bot" });
             Ok(())
         }
-        "stop" => match discord::bot_pid(&cfg) {
-            Some(pid) => {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                let _ = std::fs::remove_file(cfg.home.join("discord.pid"));
-                println!("stopped the Discord bot (pid {pid})");
-                Ok(())
-            }
-            None => {
-                println!("the Discord bot is not running in the background");
-                Ok(())
-            }
-        },
         "allow" | "deny" => {
             let id = discord_id(&p)?;
             let add = p[0] == "allow";
@@ -764,7 +750,12 @@ fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
             let id = me["id"].as_str().unwrap_or("?");
             println!("bot        {} ({id})", me["username"].as_str().unwrap_or("?"));
             println!("invite     {}", discord::invite_url(id));
-            println!("running    {}", discord::bot_pid(&cfg).map_or("no (`buer discord start`)".to_string(), |p| format!("yes, pid {p} (log ~/.buer/logs/discord.log)")));
+            println!("running    {}", match (discord::bot_pid(&cfg), service::installed(service::DISCORD)) {
+                (Some(p), true) => format!("yes, pid {p}; starts at login (log ~/.buer/logs/discord.log)"),
+                (Some(p), false) => format!("yes, pid {p}; not at login (`buer discord start`)"),
+                (None, true) => "starting or restarting (launchd); see ~/.buer/logs/discord.log".to_string(),
+                (None, false) => "no (`buer discord start`)".to_string(),
+            });
             println!("owners     {:?}", cfg.discord.allowed_users);
             println!("free       {:?}", cfg.discord.free_channels);
             println!("notify     {}", cfg.discord.notify_channel.as_deref().unwrap_or("-"));
@@ -901,6 +892,7 @@ fn main() {
                 Ok(())
             }
             "models" => models::cmd(cfg, rest),
+            "service" => service::cmd(cfg, rest),
             "tools" => {
                 let rt = runtime(cfg.clone(), std::env::current_dir()?, Arc::new(tools::AutoApprove(false)), Arc::new(|_: &str, _: Event| {}), false, Some(Voice::new(cfg)));
                 for t in tools::all_tools(&rt) {
