@@ -39,7 +39,7 @@ buer doctor
 ## Use
 
 ```text
-buer chat                 interactive; /todos /speak /listen /new /exit
+buer chat                 interactive (type / for the command menu, /help for keys)
 buer "do something"       one task, then exit (--yes approves risky commands, --json)
 buer voice                spoken conversation (needs microphone permission)
 buer say "text" | buer listen
@@ -49,6 +49,23 @@ buer daemon               runs cron jobs; results go to ~/.buer/inbox and a noti
 buer discord              Discord bot (see below)
 buer tools                list the tools
 ```
+
+In a terminal, `buer chat` is a full-screen-free TUI that streams each answer as rendered
+markdown:
+
+- **Input:** a line editor that handles Korean IME input and wide characters. History persists
+  in `~/.buer/history.jsonl`, pastes stay one message, and Ctrl+J adds a new line.
+- **Command menu:** typing `/` opens it; ↑↓ select and Tab completes.
+- **Progress:** a spinner shows elapsed time and tokens while the model works.
+- **Tools:** each call shows as a block with a three-line preview. Ctrl+O (or `/output`)
+  shows the last output in full.
+- **Turn summary:** steps, tool calls, context size and tokens generated.
+- **Interrupting:** Ctrl+C stops a turn at once, even during a long prefill. The model
+  request is dropped and a running command is killed. A second Ctrl+C quits.
+- **Safety:** text from the model and from tools never reaches the terminal as control
+  sequences.
+
+Without a terminal (pipes), chat reads plain lines.
 
 Settings live in `~/.buer/config.json`, and long-term memory lives in `~/.buer/MEMORY.md`. Commands that look risky ask for approval on the terminal. Unattended cron runs refuse them.
 

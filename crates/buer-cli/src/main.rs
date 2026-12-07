@@ -2,6 +2,7 @@
 
 mod discord;
 mod models;
+mod tui;
 mod voice;
 
 use anyhow::{bail, Context, Result};
@@ -120,7 +121,7 @@ impl Printer {
         let tag = if sub { format!("\x1b[35m[{}]\x1b[0m ", label.trim_start_matches("buer>")) } else { String::new() };
         let _ = match e {
             Event::ToolStart { name, args } => writeln!(err, "{tag}\x1b[2m→ {name} {}\x1b[0m", args.chars().take(160).collect::<String>().replace('\n', " ")),
-            Event::ToolEnd { name, ok, summary } => writeln!(err, "{tag}\x1b[2m{} {name}: {}\x1b[0m", if ok { "✓" } else { "✗" }, summary),
+            Event::ToolEnd { name, ok, summary, .. } => writeln!(err, "{tag}\x1b[2m{} {name}: {}\x1b[0m", if ok { "✓" } else { "✗" }, summary),
             Event::Todos(t) => writeln!(err, "{tag}\x1b[36m{}\x1b[0m", tools::todos::render(&t)),
             Event::Notice(n) => writeln!(err, "{tag}\x1b[2m({n})\x1b[0m"),
             Event::Text(_) => Ok(()),
@@ -168,7 +169,150 @@ fn session_path(cfg: &Config) -> PathBuf {
     cfg.home.join("sessions").join("last.json")
 }
 
+fn history_path(cfg: &Config) -> PathBuf {
+    cfg.home.join("history.jsonl")
+}
+
+fn load_history(cfg: &Config) -> Vec<String> {
+    let text = std::fs::read_to_string(history_path(cfg)).unwrap_or_default();
+    let mut h: Vec<String> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let n = h.len().saturating_sub(1000);
+    h.drain(..n);
+    h
+}
+
+fn save_history(cfg: &Config, line: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(history_path(cfg)) {
+        let _ = writeln!(f, "{}", serde_json::Value::String(line.to_string()));
+    }
+}
+
+/// The interactive terminal (see tui.rs); `cmd_chat` falls back to plain lines without a tty.
+fn chat_tui(cfg: Config, args: &[String]) -> Result<()> {
+    let ui = tui::Ui::new();
+    let v = Voice::new(cfg.clone());
+    let u2 = ui.clone();
+    let sink: tools::EventSink = Arc::new(move |label: &str, e: Event| u2.event(label, e));
+    let rt = runtime(cfg.clone(), cwd_from(args)?, Arc::new(tui::TuiApprover { ui: ui.clone(), auto_yes: has(args, "--yes") }), sink, false, Some(v.clone()));
+    let mut agent = Agent::main(rt.clone(), "");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cwd = rt.cwd.display().to_string();
+    let cwd = if !home.is_empty() && cwd.starts_with(&home) { format!("~{}", &cwd[home.len()..]) } else { cwd };
+    let (cols, _) = tui::size();
+    let model = cfg.model.model.clone();
+    ui.say(&format!(
+        "\n{} {}  {}\n  {}\n  {}\n",
+        ui.accent("●"),
+        ui.bold("Buer"),
+        ui.dim(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        tui::clip(&format!("{model} · {cwd}"), cols.saturating_sub(4)),
+        ui.dim(&tui::clip("/help for commands · Ctrl+C interrupts a turn · Ctrl+D quits", cols.saturating_sub(4)))
+    ));
+    if has(args, "--resume") && session_path(&cfg).exists() {
+        agent.load_session(&session_path(&cfg))?;
+        ui.say(&format!("  {}\n", ui.dim(&format!("resumed {} messages", agent.messages.len() - 1))));
+    }
+    let mut ed = tui::Editor::with_history(load_history(&cfg));
+    let mut speak = false;
+    let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_string();
+    loop {
+        ui.say("\n");
+        let status = format!("{}{}", short(&model), if speak { " · speaking" } else { "" });
+        let Some(line) = ui.read_line(&mut ed, &status) else { break };
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        save_history(&cfg, &line);
+        match input {
+            "/exit" | "/quit" => break,
+            "/help" => {
+                let mut s = format!("\n{} {}\n", ui.accent("●"), ui.bold("Commands"));
+                for (c, h) in tui::COMMANDS {
+                    s.push_str(&format!("  {c:<10} {}\n", ui.dim(h)));
+                }
+                s.push_str(&format!("\n{} {}\n", ui.accent("●"), ui.bold("Keys")));
+                for (k, h) in [("Enter", "send"), ("Ctrl+J, Alt+Enter", "new line"), ("↑ ↓", "history (or the command menu)"), ("Ctrl+A/E, Alt+←/→", "line start/end, word left/right"), ("Ctrl+W/U/K", "delete word, to start, to end"), ("Ctrl+O", "last tool output in full"), ("Ctrl+L", "clear the screen"), ("Ctrl+C", "clear the line; during a turn, interrupt it"), ("Ctrl+D", "quit")] {
+                    s.push_str(&format!("  {k:<18} {}\n", ui.dim(h)));
+                }
+                ui.say(&s);
+                continue;
+            }
+            "/new" | "/clear" => {
+                agent = Agent::main(rt.clone(), "");
+                ui.say(&format!("  {}\n", ui.dim("new conversation")));
+                continue;
+            }
+            "/todos" => {
+                ui.say(&format!("\n{} {}\n{}", ui.accent("●"), ui.bold("Plan"), ui.todos(&agent.todos())));
+                continue;
+            }
+            "/output" => {
+                ui.say(&ui.last_output());
+                continue;
+            }
+            "/status" => {
+                if let Err(e) = models::cmd(cfg.clone(), &["status".to_string()]) {
+                    ui.say(&format!("  {}\n", ui.paint(&format!("{e:#}"), "31")));
+                }
+                continue;
+            }
+            "/speak" => {
+                speak = !speak;
+                ui.say(&format!("  {}\n", ui.dim(&format!("reading answers aloud: {}", if speak { "on" } else { "off" }))));
+                continue;
+            }
+            _ if input.starts_with('/') && !input.contains(char::is_whitespace) && input != "/listen" => {
+                ui.say(&format!("  {}\n", ui.paint(&format!("unknown command {input} (/help)"), "33")));
+                continue;
+            }
+            _ => {}
+        }
+        let text = if input == "/listen" {
+            ui.say(&format!("  {}\n", ui.dim("listening… speak now")));
+            match v.record(30.0)? {
+                Some(p) => {
+                    let t = v.transcribe_file(&p, cfg.voice.language.as_deref())?;
+                    let _ = std::fs::remove_file(&p);
+                    ui.say(&format!("  {}\n", ui.dim(&format!("you said: {}", tui::clean(&t.text)))));
+                    t.text
+                }
+                None => {
+                    ui.say(&format!("  {}\n", ui.dim("no speech detected")));
+                    continue;
+                }
+            }
+        } else {
+            line.clone()
+        };
+        tui::arm_interrupt();
+        let quiet = tui::Quiet::new();
+        ui.begin_turn();
+        let r = agent.run(Message::user(text));
+        drop(quiet);
+        match &r {
+            Ok((answer, stats)) => {
+                ui.end_turn(Some(stats), None);
+                if speak {
+                    if let Err(e) = v.speak(answer) {
+                        ui.say(&format!("  {}\n", ui.dim(&format!("speech failed: {e}"))));
+                    }
+                }
+            }
+            Err(e) => ui.end_turn(None, Some(e)),
+        }
+        buer_agent::interrupt::clear();
+        let _ = agent.save_session(&session_path(&cfg));
+    }
+    ui.say("\n");
+    Ok(())
+}
+
 fn cmd_chat(cfg: Config, args: &[String]) -> Result<()> {
+    if tui::is_tty() {
+        return chat_tui(cfg, args);
+    }
     let printer = Arc::new(Printer { json: false, in_text: Mutex::new(false) });
     let v = Voice::new(cfg.clone());
     let rt = runtime(cfg.clone(), cwd_from(args)?, Arc::new(TtyApprover { auto_yes: has(args, "--yes") }), printer.sink(), false, Some(v.clone()));
@@ -313,7 +457,7 @@ fn run_job(cfg: &Config, job: &buer_agent::cron::Job) -> Result<String> {
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let l2 = log.clone();
     let sink: tools::EventSink = Arc::new(move |label: &str, e: Event| {
-        if let Event::ToolEnd { name, ok, summary } = e {
+        if let Event::ToolEnd { name, ok, summary, .. } = e {
             l2.lock().unwrap().push(format!("[{label}] {} {name}: {summary}", if ok { "ok" } else { "error" }));
         }
     });

@@ -47,7 +47,8 @@ pub struct AgentState {
 pub enum Event {
     Text(String),
     ToolStart { name: String, args: String },
-    ToolEnd { name: String, ok: bool, summary: String },
+    /// `output`: the tool's full text result (clipped), for front ends that can show it on demand.
+    ToolEnd { name: String, ok: bool, summary: String, output: String },
     Todos(Vec<Todo>),
     Notice(String),
 }

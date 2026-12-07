@@ -65,7 +65,7 @@ pub fn run_command(mut cmd: Command, timeout: Duration) -> Result<Run> {
         if let Some(s) = child.try_wait()? {
             break Some(s);
         }
-        if start.elapsed() > timeout {
+        if start.elapsed() > timeout || crate::interrupt::requested() {
             timed_out = true;
             let _ = child.kill();
             break child.wait().ok();
@@ -85,7 +85,7 @@ pub fn run_command(mut cmd: Command, timeout: Duration) -> Result<Run> {
 }
 
 fn report(r: Run) -> ToolOutput {
-    let head = if r.timed_out { "TIMED OUT (process killed)".to_string() } else { format!("exit code {}", r.code.map_or("signal".into(), |c| c.to_string())) };
+    let head = if r.timed_out && crate::interrupt::requested() { "INTERRUPTED by the user (process killed)".to_string() } else if r.timed_out { "TIMED OUT (process killed)".to_string() } else { format!("exit code {}", r.code.map_or("signal".into(), |c| c.to_string())) };
     ToolOutput::text(format!("{head} in {:.1}s\n{}", r.secs, if r.output.trim().is_empty() { "(no output)".into() } else { clip(&r.output, 20_000) }))
 }
 

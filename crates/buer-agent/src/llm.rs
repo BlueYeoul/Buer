@@ -154,15 +154,47 @@ impl Llm for OpenAiClient {
             body["temperature"] = json!(t);
         }
         // Hold the model for this request (modeld, if running, may have unloaded it).
-        let _lease = crate::models::hold(&self.cfg.base_url)?;
+        let lease = crate::models::hold(&self.cfg.base_url)?;
+        // The request runs on a worker so that Ctrl+C returns at once, even during a long
+        // prefill that sends nothing; the worker drops the connection at the next chunk, which
+        // stops the server's generation.
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<String, Result<Reply>>>();
+        let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (agent, url, key, gone) = (self.agent.clone(), self.url("/chat/completions"), self.cfg.api_key.clone(), abandoned.clone());
+        std::thread::spawn(move || {
+            let _lease = lease;
+            let cancel = || gone.load(std::sync::atomic::Ordering::SeqCst);
+            let r = Self::request(&agent, &url, key.as_deref(), &body, &mut |t| {
+                let _ = tx.send(Ok(t.to_string()));
+            }, &cancel);
+            let _ = tx.send(Err(r));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(t)) => on_text(&t),
+                Ok(Err(r)) => return r.with_context(|| format!("chat with {} at {}", self.cfg.model, self.cfg.base_url)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::interrupt::requested() {
+                        abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(crate::interrupt::Interrupted.into());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("model request thread ended without a reply"),
+            }
+        }
+    }
+}
+
+impl OpenAiClient {
+    fn request(agent: &ureq::Agent, url: &str, key: Option<&str>, body: &Value, on_text: &mut dyn FnMut(&str), cancel: &dyn Fn() -> bool) -> Result<Reply> {
         let mut last_err = None;
         for attempt in 0..3 {
-            let mut req = self.agent.post(&self.url("/chat/completions")).set("Content-Type", "application/json");
-            if let Some(k) = &self.cfg.api_key {
+            let mut req = agent.post(url).set("Content-Type", "application/json");
+            if let Some(k) = key {
                 req = req.set("Authorization", &format!("Bearer {k}"));
             }
-            match req.send_json(&body) {
-                Ok(resp) => return parse_stream(resp.into_reader(), on_text),
+            match req.send_json(body) {
+                Ok(resp) => return parse_stream_until(resp.into_reader(), on_text, cancel),
                 Err(ureq::Error::Status(code, resp)) => {
                     let text = resp.into_string().unwrap_or_default();
                     if code >= 500 && attempt < 2 {
@@ -178,17 +210,25 @@ impl Llm for OpenAiClient {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model request failed"))).context(format!("chat with {} at {}", self.cfg.model, self.cfg.base_url))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model request failed")))
     }
 }
 
 /// Parse an SSE stream (or a plain JSON body) into a reply.
 pub fn parse_stream(reader: impl std::io::Read, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    parse_stream_until(reader, on_text, &|| false)
+}
+
+/// `parse_stream`, stopping (and dropping the connection) as soon as `cancel` says so.
+pub fn parse_stream_until(reader: impl std::io::Read, on_text: &mut dyn FnMut(&str), cancel: &dyn Fn() -> bool) -> Result<Reply> {
     let mut r = Reply::default();
     let mut calls: Vec<(String, String, String)> = vec![];
     let mut plain = String::new();
     let mut saw_sse = false;
     for line in BufReader::new(reader).lines() {
+        if cancel() {
+            return Err(crate::interrupt::Interrupted.into());
+        }
         let line = line?;
         let Some(data) = line.strip_prefix("data:") else {
             if !saw_sse {

@@ -84,7 +84,7 @@ impl Agent {
             }
         };
         let summary: String = out.text.lines().next().unwrap_or("").chars().take(160).collect();
-        self.emit(Event::ToolEnd { name: call.name.clone(), ok, summary });
+        self.emit(Event::ToolEnd { name: call.name.clone(), ok, summary, output: clip(&out.text, 20_000) });
         self.rt.journal.record("tool", json!({"agent": self.label, "tool": call.name, "args": clip(&call.arguments, 4000), "ok": ok, "result": clip(&out.text, 4000)}));
         (ok, out)
     }
@@ -154,7 +154,15 @@ impl Agent {
                 self.messages.push(Message::Assistant { content: r.content.clone(), tool_calls: vec![] });
                 return Ok((r.content, stats));
             }
-            let reply = self.chat(true)?;
+            let reply = match crate::interrupt::check().and_then(|_| self.chat(true)) {
+                Ok(r) => r,
+                Err(e) if crate::interrupt::is(&e) => {
+                    self.messages.push(Message::Assistant { content: "(interrupted by the user)".into(), tool_calls: vec![] });
+                    self.rt.journal.record("interrupted", json!({"agent": self.label, "steps": stats.steps}));
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             stats.steps += 1;
             stats.prompt_tokens = reply.prompt_tokens;
             stats.completion_tokens += reply.completion_tokens;
@@ -177,7 +185,7 @@ impl Agent {
                     hs.into_iter().map(|h| h.join().unwrap_or_else(|_| (false, ToolOutput::text("Error: subagent thread crashed")))).collect()
                 })
             } else {
-                calls.iter().map(|c| self.call_tool(c)).collect()
+                calls.iter().map(|c| if crate::interrupt::requested() { (false, ToolOutput::text("Not run: the user interrupted the turn.")) } else { self.call_tool(c) }).collect()
             };
             for (c, (_, out)) in calls.iter().zip(results) {
                 let out = self.spill(&c.name, out);
@@ -195,6 +203,10 @@ impl Agent {
                         }
                     }
                 }
+            }
+            if crate::interrupt::requested() {
+                self.rt.journal.record("interrupted", json!({"agent": self.label, "steps": stats.steps}));
+                return Err(crate::interrupt::Interrupted.into());
             }
             if reply.prompt_tokens > self.rt.cfg.compact_tokens {
                 if let Err(e) = self.compact() {
