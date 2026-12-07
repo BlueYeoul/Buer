@@ -3,7 +3,7 @@ use anyhow::Result;
 use buer_agent::agent::Agent;
 use buer_agent::config::Config;
 use buer_agent::journal::Journal;
-use buer_agent::llm::{Llm, Message, Reply, ToolCall};
+use buer_agent::llm::{Delta, Llm, Message, Reply, ToolCall};
 use buer_agent::tools::{AutoApprove, Cx, Event, Runtime, Tool, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -14,10 +14,10 @@ struct Scripted {
     calls: Mutex<usize>,
 }
 impl Llm for Scripted {
-    fn chat(&self, m: &[Message], t: &[Value], on: &mut dyn FnMut(&str)) -> Result<Reply> {
+    fn chat(&self, m: &[Message], t: &[Value], on: &mut dyn FnMut(Delta)) -> Result<Reply> {
         *self.calls.lock().unwrap() += 1;
         let r = (self.f)(m, t);
-        on(&r.content);
+        on(Delta::Text(&r.content));
         Ok(r)
     }
     fn name(&self) -> String {
@@ -43,7 +43,7 @@ fn runtime(llm: Arc<dyn Llm>, events: Arc<Mutex<Vec<(String, String)>>>) -> (Arc
         llm,
         approver: Arc::new(AutoApprove(false)),
         events: Arc::new(move |label: &str, e: Event| {
-            let s = match e { Event::ToolStart { name, .. } => format!("start:{name}"), Event::ToolEnd { name, ok, .. } => format!("end:{name}:{ok}"), Event::Todos(t) => format!("todos:{}", t.len()), Event::Text(_) => return, Event::Notice(n) => format!("notice:{n}") };
+            let s = match e { Event::ToolStart { name, .. } => format!("start:{name}"), Event::ToolEnd { name, ok, .. } => format!("end:{name}:{ok}"), Event::Todos(t) => format!("todos:{}", t.len()), Event::Text(_) | Event::Progress(_) => return, Event::Notice(n) => format!("notice:{n}") };
             ev.lock().unwrap().push((label.to_string(), s));
         }),
         extra_tools: Mutex::new(vec![]),

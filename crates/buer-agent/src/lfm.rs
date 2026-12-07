@@ -239,7 +239,7 @@ impl Llm for LfmClient {
         self.cfg.model.clone()
     }
 
-    fn chat(&self, messages: &[Message], tools: &[Value], on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    fn chat(&self, messages: &[Message], tools: &[Value], on: &mut dyn FnMut(crate::llm::Delta)) -> Result<Reply> {
         let (req, image) = build_request(messages, tools, self.cfg.max_tokens.min(4096))?;
         let _lease = crate::models::hold("lfm:")?;
         let result = self.call(&req);
@@ -250,7 +250,7 @@ impl Llm for LfmClient {
         let text = v["generate"]["text"].as_str().unwrap_or("");
         let (content, tool_calls) = parse_reply(text, tools);
         if !content.is_empty() {
-            on_text(&content);
+            on(crate::llm::Delta::Text(&content));
         }
         let stats = &v["generate"]["stats"];
         Ok(Reply {

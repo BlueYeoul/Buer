@@ -4,7 +4,7 @@
 //! markdown, a usage line per turn, approvals). Model and tool text is shown as printable
 //! content only: terminal control characters never reach the terminal.
 
-use buer_agent::tools::{Approver, Event, Todo};
+use buer_agent::tools::{Approver, Event, Stage, Todo};
 use serde_json::Value;
 use std::io::Write;
 use std::sync::{Arc, Mutex, Weak};
@@ -813,7 +813,7 @@ impl Ui {
         }
         let secs = t0.elapsed().as_secs_f64();
         let since = st.turn.map(|t| t.elapsed().as_secs_f64()).unwrap_or(secs);
-        let tokens = if st.chunks > 0 { format!(" · ↓ {} tokens", st.chunks) } else { String::new() };
+        let tokens = match st.chunks { 0 => String::new(), 1 => " · ↓ 1 token".into(), n => format!(" · ↓ {n} tokens") };
         let (cols, _) = size();
         let line = clip(&format!("{label} · {since:.0}s{tokens} · Ctrl+C to interrupt"), cols.saturating_sub(4));
         let frame = FRAMES[(secs * 10.0) as usize % FRAMES.len()];
@@ -892,6 +892,25 @@ impl Ui {
                 Self::spin(&mut st, "Working");
             }
             Event::Text(_) => {}
+            Event::Progress(stage) if !sub => {
+                st.chunks += 1;
+                match stage {
+                    Stage::Reasoning if !st.text_open => {
+                        if st.spin.as_ref().is_some_and(|s| s.0 != "Thinking") {
+                            Self::spin(&mut st, "Thinking");
+                        }
+                    }
+                    Stage::Reasoning => {}
+                    Stage::ToolCall => {
+                        // The answer so far is done; show the call being written.
+                        Self::close_text(&mut st);
+                        if st.spin.as_ref().is_none_or(|s| s.0 != "Writing a tool call") {
+                            Self::spin(&mut st, "Writing a tool call");
+                        }
+                    }
+                }
+            }
+            Event::Progress(_) => {}
             Event::ToolStart { name, args } => {
                 Self::close_text(&mut st);
                 let brief = brief(&name, &args);

@@ -2,7 +2,7 @@
 //! and crash isolation for tools.
 
 use crate::config::SubagentSpec;
-use crate::llm::{Llm, Message, Reply, ToolCall};
+use crate::llm::{Delta, Llm, Message, Reply, ToolCall};
 use crate::prompts;
 use crate::tools::{self, clip, AgentState, Cx, Event, Runtime, Tool, ToolOutput};
 use anyhow::{bail, Result};
@@ -137,7 +137,14 @@ impl Agent {
         let schemas = if with_tools { self.schemas() } else { vec![] };
         let rt = self.rt.clone();
         let label = self.label.clone();
-        self.llm.chat(&self.messages, &schemas, &mut |t| (rt.events)(&label, Event::Text(t.to_string())))
+        self.llm.chat(&self.messages, &schemas, &mut |d| {
+            let e = match d {
+                Delta::Text(t) => Event::Text(t.to_string()),
+                Delta::Reasoning(_) => Event::Progress(tools::Stage::Reasoning),
+                Delta::ToolCall(_) => Event::Progress(tools::Stage::ToolCall),
+            };
+            (rt.events)(&label, e)
+        })
     }
 
     /// Run one user turn to completion and return the final answer.

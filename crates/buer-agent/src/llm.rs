@@ -104,8 +104,19 @@ pub fn client_for(cfg: &ModelConfig) -> std::sync::Arc<dyn Llm> {
     }
 }
 
+/// A piece of a reply as it streams in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delta<'a> {
+    /// Answer text, shown to the user.
+    Text(&'a str),
+    /// The model's reasoning before it answers; front ends show progress, not the text.
+    Reasoning(&'a str),
+    /// Part of a tool call (name or arguments) being written.
+    ToolCall(&'a str),
+}
+
 pub trait Llm: Send + Sync {
-    fn chat(&self, messages: &[Message], tools: &[Value], on_text: &mut dyn FnMut(&str)) -> Result<Reply>;
+    fn chat(&self, messages: &[Message], tools: &[Value], on: &mut dyn FnMut(Delta)) -> Result<Reply>;
     fn name(&self) -> String;
 }
 
@@ -140,7 +151,7 @@ impl Llm for OpenAiClient {
         self.cfg.model.clone()
     }
 
-    fn chat(&self, messages: &[Message], tools: &[Value], on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    fn chat(&self, messages: &[Message], tools: &[Value], on: &mut dyn FnMut(Delta)) -> Result<Reply> {
         let mut wire = vec![];
         for m in messages {
             m.to_wire(&mut wire);
@@ -158,20 +169,30 @@ impl Llm for OpenAiClient {
         // The request runs on a worker so that Ctrl+C returns at once, even during a long
         // prefill that sends nothing; the worker drops the connection at the next chunk, which
         // stops the server's generation.
-        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<String, Result<Reply>>>();
+        // Streamed pieces travel as (kind, text): 0 text, 1 reasoning, 2 tool call.
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(u8, String), Result<Reply>>>();
         let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (agent, url, key, gone) = (self.agent.clone(), self.url("/chat/completions"), self.cfg.api_key.clone(), abandoned.clone());
         std::thread::spawn(move || {
             let _lease = lease;
             let cancel = || gone.load(std::sync::atomic::Ordering::SeqCst);
-            let r = Self::request(&agent, &url, key.as_deref(), &body, &mut |t| {
-                let _ = tx.send(Ok(t.to_string()));
+            let r = Self::request(&agent, &url, key.as_deref(), &body, &mut |d| {
+                let piece = match d {
+                    Delta::Text(t) => (0, t),
+                    Delta::Reasoning(t) => (1, t),
+                    Delta::ToolCall(t) => (2, t),
+                };
+                let _ = tx.send(Ok((piece.0, piece.1.to_string())));
             }, &cancel);
             let _ = tx.send(Err(r));
         });
         loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(t)) => on_text(&t),
+                Ok(Ok((k, t))) => on(match k {
+                    0 => Delta::Text(&t),
+                    1 => Delta::Reasoning(&t),
+                    _ => Delta::ToolCall(&t),
+                }),
                 Ok(Err(r)) => return r.with_context(|| format!("chat with {} at {}", self.cfg.model, self.cfg.base_url)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if crate::interrupt::requested() {
@@ -186,7 +207,7 @@ impl Llm for OpenAiClient {
 }
 
 impl OpenAiClient {
-    fn request(agent: &ureq::Agent, url: &str, key: Option<&str>, body: &Value, on_text: &mut dyn FnMut(&str), cancel: &dyn Fn() -> bool) -> Result<Reply> {
+    fn request(agent: &ureq::Agent, url: &str, key: Option<&str>, body: &Value, on: &mut dyn FnMut(Delta), cancel: &dyn Fn() -> bool) -> Result<Reply> {
         let mut last_err = None;
         for attempt in 0..3 {
             let mut req = agent.post(url).set("Content-Type", "application/json");
@@ -194,7 +215,7 @@ impl OpenAiClient {
                 req = req.set("Authorization", &format!("Bearer {k}"));
             }
             match req.send_json(body) {
-                Ok(resp) => return parse_stream_until(resp.into_reader(), on_text, cancel),
+                Ok(resp) => return parse_stream_until(resp.into_reader(), on, cancel),
                 Err(ureq::Error::Status(code, resp)) => {
                     let text = resp.into_string().unwrap_or_default();
                     if code >= 500 && attempt < 2 {
@@ -215,12 +236,12 @@ impl OpenAiClient {
 }
 
 /// Parse an SSE stream (or a plain JSON body) into a reply.
-pub fn parse_stream(reader: impl std::io::Read, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
-    parse_stream_until(reader, on_text, &|| false)
+pub fn parse_stream(reader: impl std::io::Read, on: &mut dyn FnMut(Delta)) -> Result<Reply> {
+    parse_stream_until(reader, on, &|| false)
 }
 
 /// `parse_stream`, stopping (and dropping the connection) as soon as `cancel` says so.
-pub fn parse_stream_until(reader: impl std::io::Read, on_text: &mut dyn FnMut(&str), cancel: &dyn Fn() -> bool) -> Result<Reply> {
+pub fn parse_stream_until(reader: impl std::io::Read, on: &mut dyn FnMut(Delta), cancel: &dyn Fn() -> bool) -> Result<Reply> {
     let mut r = Reply::default();
     let mut calls: Vec<(String, String, String)> = vec![];
     let mut plain = String::new();
@@ -253,12 +274,15 @@ pub fn parse_stream_until(reader: impl std::io::Read, on_text: &mut dyn FnMut(&s
         let Some(delta) = v["choices"].get(0).map(|c| &c["delta"]) else { continue };
         if let Some(t) = delta["content"].as_str() {
             if !t.is_empty() {
-                on_text(t);
+                on(Delta::Text(t));
                 r.content.push_str(t);
             }
         }
-        if let Some(t) = delta["reasoning_content"].as_str() {
-            r.reasoning.push_str(t);
+        if let Some(t) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
+            if !t.is_empty() {
+                on(Delta::Reasoning(t));
+                r.reasoning.push_str(t);
+            }
         }
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
             let idx = tc["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
@@ -271,9 +295,13 @@ pub fn parse_stream_until(reader: impl std::io::Read, on_text: &mut dyn FnMut(&s
             }
             if let Some(n) = tc["function"]["name"].as_str() {
                 c.1.push_str(n);
+                on(Delta::ToolCall(n));
             }
             if let Some(a) = tc["function"]["arguments"].as_str() {
                 c.2.push_str(a);
+                if !a.is_empty() {
+                    on(Delta::ToolCall(a));
+                }
             }
         }
     }
@@ -282,7 +310,7 @@ pub fn parse_stream_until(reader: impl std::io::Read, on_text: &mut dyn FnMut(&s
         let m = &v["choices"][0]["message"];
         r.content = m["content"].as_str().unwrap_or("").to_string();
         if !r.content.is_empty() {
-            on_text(&r.content);
+            on(Delta::Text(&r.content));
         }
         r.reasoning = m["reasoning_content"].as_str().unwrap_or("").to_string();
         for (i, tc) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
@@ -311,9 +339,16 @@ data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"fun
 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"/tmp\\\"}\"}}]}}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n\
 data: [DONE]\n";
-        let mut seen = String::new();
-        let r = parse_stream(s.as_bytes(), &mut |t| seen.push_str(t)).unwrap();
+        let (mut seen, mut thought, mut call) = (String::new(), String::new(), String::new());
+        let r = parse_stream(s.as_bytes(), &mut |d| match d {
+            Delta::Text(t) => seen.push_str(t),
+            Delta::Reasoning(t) => thought.push_str(t),
+            Delta::ToolCall(t) => call.push_str(t),
+        })
+        .unwrap();
         assert_eq!(seen, "Hi ");
+        assert_eq!(thought, "think");
+        assert_eq!(call, "ls{\"path\":\"/tmp\"}");
         assert_eq!(r.reasoning, "think");
         assert_eq!(r.tool_calls, vec![ToolCall { id: "c1".into(), name: "ls".into(), arguments: "{\"path\":\"/tmp\"}".into() }]);
         assert_eq!((r.prompt_tokens, r.completion_tokens), (10, 3));

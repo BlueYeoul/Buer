@@ -51,6 +51,14 @@ pub enum Event {
     ToolEnd { name: String, ok: bool, summary: String, output: String },
     Todos(Vec<Todo>),
     Notice(String),
+    /// One streamed piece of reasoning or of a tool call: progress only, nothing to print.
+    Progress(Stage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Reasoning,
+    ToolCall,
 }
 
 pub type EventSink = Arc<dyn Fn(&str, Event) + Send + Sync>;
