@@ -28,9 +28,32 @@ The main model is a local OpenAI-compatible server (Qwen at `http://127.0.0.1:23
 ./install.sh
 ```
 
-The script installs `buer` and `buer-mac` into `~/.local/bin`. The Supertonic-3 weights go in `models/supertonic-3` (`hf download Supertone/supertonic-3`). Whisper weights come from the Hugging Face cache (`openai/whisper-large-v3-turbo`).
+The script installs `buer` into `~/.local/bin`. The macOS helper `buer-mac` goes in `~/Applications/Buer.app`, with a link in `~/.local/bin`. The Supertonic-3 weights go in `models/supertonic-3` (`hf download Supertone/supertonic-3`). Whisper weights come from the Hugging Face cache (`openai/whisper-large-v3-turbo`).
 
-Check the setup with:
+Then grant the permissions and choose the approvals:
+
+```bash
+buer setup        # or /setup in chat
+```
+
+The screen lists:
+
+- **macOS permissions:** Screen Recording, Accessibility and Microphone, each marked allowed or
+  not. Enter asks macOS and opens the right pane of System Settings. You turn on "Buer" there,
+  and the screen updates by itself.
+- **Approvals:** whether risky shell commands and writes outside the allowed folders ask first
+  or go ahead.
+- **Writable folders:** the folders Buer writes to without asking. `+ PATH` adds one and
+  `- NUMBER` removes one.
+
+The permissions belong to **Buer.app**, not to the terminal. The helper runs with the calling
+app's responsibility disclaimed, so one grant covers every terminal, `buer daemon`, cron and
+Discord. The "Permissions of" row switches back to the terminal's permissions if you prefer
+those. `install.sh` replaces Buer.app only when the helper changed, and macOS asks again after
+that.
+
+Approval changes apply to running sessions at once. Unattended cron runs still refuse risky
+commands whatever the setting. Check everything with:
 
 ```bash
 buer doctor
@@ -67,7 +90,7 @@ markdown:
 
 Without a terminal (pipes), chat reads plain lines.
 
-Settings live in `~/.buer/config.json`, and long-term memory lives in `~/.buer/MEMORY.md`. Commands that look risky ask for approval on the terminal. Unattended cron runs refuse them.
+Settings live in `~/.buer/config.json`, and long-term memory lives in `~/.buer/MEMORY.md`. Commands that look risky ask for approval on the terminal, unless `buer setup` allows them. Unattended cron runs refuse them.
 
 ## Subagents
 

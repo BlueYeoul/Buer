@@ -9,6 +9,65 @@ import Vision
 
 struct Failure: Error { let message: String }
 
+// MARK: own permission identity
+
+/// macOS charges privacy permissions (Screen Recording, Accessibility, Microphone) to the
+/// "responsible" app: the terminal when Buer runs in one, nothing usable under launchd. So the
+/// helper re-runs itself with that responsibility disclaimed, and the permissions belong to
+/// Buer.app wherever Buer runs: one grant covers the terminal, the daemon, cron and Discord.
+/// BUER_MAC_INHERIT=1 keeps the old behaviour (permissions of the calling app).
+func disclaimResponsibility() {
+    let env = ProcessInfo.processInfo.environment
+    if env["BUER_MAC_DISCLAIMED"] != nil {
+        // The parent is only a relay: if it is killed (Ctrl+C in Buer), stop too.
+        let parent = getppid()
+        Thread.detachNewThread { while true { usleep(200_000); if getppid() != parent { exit(130) } } }
+        return
+    }
+    // Only the installed Buer.app has an identity to give permissions to (and the Info.plist
+    // with the reasons macOS shows); a bare development build keeps the caller's permissions.
+    if env["BUER_MAC_INHERIT"] == "1" || appBundle() == nil { return }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim") else { return }
+    typealias SetDisclaim = @convention(c) (UnsafeMutablePointer<posix_spawnattr_t?>, Int32) -> Int32
+    let setDisclaim = unsafeBitCast(sym, to: SetDisclaim.self)
+    var attr: posix_spawnattr_t? = nil
+    guard posix_spawnattr_init(&attr) == 0 else { return }
+    defer { posix_spawnattr_destroy(&attr) }
+    guard setDisclaim(&attr, 1) == 0 else { return }
+    let exe = executablePath()
+    var childEnv = env
+    childEnv["BUER_MAC_DISCLAIMED"] = "1"
+    let argv: [UnsafeMutablePointer<CChar>?] = ([exe] + Array(CommandLine.arguments.dropFirst())).map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = childEnv.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    var pid: pid_t = 0
+    let rc = posix_spawn(&pid, exe, nil, &attr, argv, envp)
+    argv.forEach { free($0) }
+    envp.forEach { free($0) }
+    guard rc == 0 else { return }  // run in this process instead
+    var status: Int32 = 0
+    while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+    exit(status & 0x7f == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f))
+}
+
+func executablePath() -> String {
+    (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+}
+
+/// The Buer.app this helper runs from (…/Buer.app/Contents/MacOS/buer-mac), if any.
+func appBundle() -> String? {
+    let app = URL(fileURLWithPath: executablePath()).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    return app.pathExtension == "app" ? app.path : nil
+}
+
+func micStatus() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return "authorized"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    default: return "not_determined"
+    }
+}
+
 func emit(_ obj: Any) {
     let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{}".utf8)
     FileHandle.standardOutput.write(data)
@@ -250,7 +309,7 @@ func capture(windowID: Int?, out: String) throws {
     try p.run()
     p.waitUntilExit()
     guard p.terminationStatus == 0, FileManager.default.fileExists(atPath: out) else {
-        throw Failure(message: "screen capture failed (grant Screen Recording permission to your terminal app in System Settings › Privacy & Security)")
+        throw Failure(message: "screen capture failed: Buer has no Screen Recording permission (run `buer setup`)")
     }
 }
 
@@ -290,7 +349,7 @@ func record(out: String, maxSeconds: Double, silence: Double, threshold: Float, 
         sem.wait()
     }
     guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-        throw Failure(message: "microphone access denied (System Settings › Privacy & Security › Microphone)")
+        throw Failure(message: "microphone access denied: Buer has no Microphone permission (run `buer setup`)")
     }
     let engine = AVAudioEngine()
     let input = engine.inputNode
@@ -342,8 +401,25 @@ func run() throws {
     guard let cmd = args.first else { throw Failure(message: "usage: buer-mac <command> [--options]") }
     switch cmd {
     case "permissions":
-        emit(["screen_recording": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted(),
-              "microphone": ["authorized", "denied", "restricted", "not_determined"][[AVAuthorizationStatus.authorized, .denied, .restricted, .notDetermined].firstIndex(of: AVCaptureDevice.authorizationStatus(for: .audio)) ?? 3]])
+        emit(["screen_recording": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted(), "microphone": micStatus(),
+              "own_identity": ProcessInfo.processInfo.environment["BUER_MAC_DISCLAIMED"] != nil,
+              "app": appBundle() ?? "", "executable": executablePath()])
+    case "request":
+        // Ask macOS for one permission: it adds Buer to the list in System Settings (and for the
+        // microphone shows its dialog). The user decides there; nothing here answers for them.
+        switch try need("kind") {
+        case "screen": emit(["kind": "screen", "granted": CGRequestScreenCaptureAccess()])
+        case "accessibility":
+            emit(["kind": "accessibility", "granted": AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)])
+        case "microphone":
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                let sem = DispatchSemaphore(value: 0)
+                AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 300)
+            }
+            emit(["kind": "microphone", "status": micStatus()])
+        case let k: throw Failure(message: "unknown permission \(k) (screen, accessibility, microphone)")
+        }
     case "request-permissions":
         CGRequestScreenCaptureAccess()
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -357,7 +433,7 @@ func run() throws {
         activate(pid: app.processIdentifier)
         emit(["ok": true, "pid": app.processIdentifier, "app": app.localizedName ?? ""])
     case "elements":
-        guard AXIsProcessTrusted() else { throw Failure(message: "Accessibility permission is required (System Settings › Privacy & Security › Accessibility)") }
+        guard AXIsProcessTrusted() else { throw Failure(message: "Buer has no Accessibility permission (run `buer setup`)") }
         let pid = Int32(try need("pid")) ?? 0
         let bounds = num("x").map { CGRect(x: $0, y: num("y") ?? 0, width: num("w") ?? 1e5, height: num("h") ?? 1e5) }
         let app = AXUIElementCreateApplication(pid)
@@ -449,6 +525,7 @@ func run() throws {
     }
 }
 
+disclaimResponsibility()
 do { try run() } catch let f as Failure {
     emit(["error": f.message]); exit(1)
 } catch {

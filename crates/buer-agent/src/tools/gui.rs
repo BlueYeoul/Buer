@@ -40,11 +40,30 @@ pub fn lfm_binary() -> Option<PathBuf> {
 }
 
 /// Run the helper and parse its JSON reply.
+/// Whether the helper uses Buer.app's own macOS permissions (the default) rather than those of
+/// the app that runs Buer (the terminal). `buer setup` switches it; stored in `<home>/mac_permissions`.
+pub fn own_permissions() -> bool {
+    let home = std::env::var_os("BUER_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| crate::config::home_dir().join(".buer"));
+    std::fs::read_to_string(home.join("mac_permissions")).map(|s| s.trim() != "terminal").unwrap_or(true)
+}
+
 pub fn helper(args: &[&str]) -> Result<Value> {
+    helper_with(args, Duration::from_secs(60))
+}
+
+/// `helper` with its own time limit (a macOS dialog the user has not answered yet can hold it).
+pub fn helper_with(args: &[&str], timeout: Duration) -> Result<Value> {
     let path = helper_path().context("the macOS helper buer-mac is not installed (run ./install.sh)")?;
-    let mut cmd = Command::new(path);
+    // The real path, so macOS sees Buer.app (not the ~/.local/bin link) as the helper's app.
+    let mut cmd = Command::new(std::fs::canonicalize(&path).unwrap_or(path));
     cmd.args(args);
-    let r = super::shell::run_command(cmd, Duration::from_secs(60))?;
+    if std::env::var_os("BUER_MAC_INHERIT").is_none() && !own_permissions() {
+        cmd.env("BUER_MAC_INHERIT", "1");
+    }
+    let r = super::shell::run_command(cmd, timeout)?;
+    if r.timed_out {
+        bail!("the macOS helper did not answer within {}s (a macOS dialog may be waiting)", timeout.as_secs());
+    }
     let line = r.output.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("").to_string();
     let v: Value = serde_json::from_str(&line).with_context(|| format!("helper returned: {}", clip(&r.output, 400)))?;
     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {

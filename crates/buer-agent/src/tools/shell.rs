@@ -94,6 +94,9 @@ fn gate(cx: &Cx, what: &str) -> Result<()> {
         if cx.rt.unattended {
             bail!("refused in unattended mode: {why}");
         }
+        if cx.rt.cfg.live_policy().0.risky_commands == crate::config::Ask::Allow {
+            return Ok(());
+        }
         if !cx.rt.approver.approve(why, what) {
             bail!("the user did not approve this command ({why})");
         }

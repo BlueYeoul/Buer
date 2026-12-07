@@ -2,6 +2,7 @@
 
 mod discord;
 mod models;
+mod setup;
 mod tui;
 mod voice;
 
@@ -33,6 +34,7 @@ USAGE
                                memory-budgeted model loading (see `buer models help`)
   buer cron list | add NAME \"SCHEDULE\" \"PROMPT\" [--speak] | rm ID | pause ID | resume ID | run ID
   buer discord                 run the Discord bot (owner-only; see `buer discord help`)
+  buer setup                   macOS permissions (one grant for Buer.app), approvals, writable folders
   buer doctor                  check model server, helper, permissions and speech models
   buer tools                   list the agent's tools
 
@@ -250,6 +252,13 @@ fn chat_tui(cfg: Config, args: &[String]) -> Result<()> {
             }
             "/output" => {
                 ui.say(&ui.last_output());
+                continue;
+            }
+            "/setup" => {
+                match setup::run(&cfg) {
+                    Ok(s) => ui.say(&format!("  {}\n", ui.dim(&s))),
+                    Err(e) => ui.say(&format!("  {}\n", ui.paint(&format!("{e:#}"), "31"))),
+                }
                 continue;
             }
             "/status" => {
@@ -713,9 +722,8 @@ fn cmd_doctor(cfg: Config) -> Result<()> {
     let helper = tools::gui::helper_path();
     println!("mac helper  {}", helper.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| ok(false).into()));
     if helper.is_some() {
-        if let Ok(p) = tools::gui::helper(&["permissions"]) {
-            println!("permissions screen={} accessibility={} microphone={}", p["screen_recording"], p["accessibility"], p["microphone"]);
-        }
+        let p = setup::Perms::read();
+        println!("permissions {}", setup::summary(&p, &setup::Settings::read(&cfg)));
     }
     println!("lfm vision  {}", tools::gui::lfm_binary().map(|p| p.display().to_string()).unwrap_or("not installed (optional)".into()));
     println!("tts         {} {}", cfg.voice.tts_dir.display(), ok(cfg.voice.tts_dir.join("onnx/vector_estimator.onnx").exists()));
@@ -749,6 +757,14 @@ fn main() {
             "cron" => cmd_cron(cfg, rest),
             "discord" => cmd_discord(cfg, rest),
             "doctor" => cmd_doctor(cfg),
+            "setup" => {
+                if tui::is_tty() {
+                    println!("{}", setup::run(&cfg)?);
+                } else {
+                    setup::print_status(&cfg);
+                }
+                Ok(())
+            }
             "models" => models::cmd(cfg, rest),
             "tools" => {
                 let rt = runtime(cfg.clone(), std::env::current_dir()?, Arc::new(tools::AutoApprove(false)), Arc::new(|_: &str, _: Event| {}), false, Some(Voice::new(cfg)));

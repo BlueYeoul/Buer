@@ -77,20 +77,20 @@ pub fn is_tty() -> bool {
     std::env::var("TERM").map(|t| t != "dumb").unwrap_or(false) && [0, 1, 2].iter().all(|&fd| unsafe { libc::isatty(fd) } == 1)
 }
 
-fn emit(s: &str) {
+pub(crate) fn emit(s: &str) {
     let mut e = std::io::stderr().lock();
     let _ = e.write_all(s.as_bytes());
     let _ = e.flush();
 }
 
 /// A terminal in raw mode until dropped.
-struct Raw {
+pub(crate) struct Raw {
     fd: i32,
     saved: libc::termios,
 }
 
 impl Raw {
-    fn enter(fd: i32, keep_signals: bool) -> Option<Raw> {
+    pub(crate) fn enter(fd: i32, keep_signals: bool) -> Option<Raw> {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
             return None;
@@ -149,7 +149,7 @@ pub fn arm_interrupt() {
     unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as usize) };
 }
 
-fn poll_read(fd: i32, timeout_ms: i32, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+pub(crate) fn poll_read(fd: i32, timeout_ms: i32, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let r = unsafe { libc::poll(&mut p, 1, timeout_ms) };
     if r == 0 {
@@ -298,6 +298,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/todos", "Show the current plan"),
     ("/status", "Models and memory"),
     ("/output", "Show the last tool output in full"),
+    ("/setup", "macOS permissions and approvals"),
     ("/speak", "Toggle reading answers aloud"),
     ("/listen", "Speak one message"),
     ("/exit", "Quit"),
@@ -1289,10 +1290,10 @@ mod tests {
         assert_eq!(ed.menu().len(), COMMANDS.len());
         typed(&mut ed, "s");
         let names: Vec<&str> = ed.menu().iter().map(|c| c.0).collect();
-        assert_eq!(names, ["/status", "/speak"]);
+        assert_eq!(names, ["/status", "/setup", "/speak"]);
         ed.apply(Key::Down);
         ed.apply(Key::Tab);
-        assert_eq!(ed.line(), "/speak");
+        assert_eq!(ed.line(), "/setup");
         let mut ed = Editor::default();
         typed(&mut ed, "/n");
         assert_eq!(ed.apply(Key::Enter), Action::Submit("/new".into()));

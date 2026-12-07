@@ -228,3 +228,35 @@ fn compaction_keeps_recent_turns() {
     assert!(events.lock().unwrap().iter().any(|(_, e)| e.starts_with("notice:compacted")));
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// `approvals.risky_commands = allow` (written by `buer setup`) applies to a running session
+/// at once; unattended runs still refuse.
+#[test]
+fn risky_command_policy_is_read_live() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s2 = seen.clone();
+    let llm: Arc<dyn Llm> = Arc::new(Scripted {
+        calls: Mutex::new(0),
+        f: Box::new(move |m, _| match m.last() {
+            Some(Message::Tool { content, .. }) => {
+                *s2.lock().unwrap() = content.clone();
+                say("done")
+            }
+            _ => call("shell", json!({"command": "echo allowed-ran # sudo"})),
+        }),
+    });
+    let shell_result = |rt: &Arc<Runtime>| -> String {
+        Agent::main(rt.clone(), "").run(Message::user("go")).unwrap();
+        seen.lock().unwrap().clone()
+    };
+    let (rt, dir) = runtime(llm, Arc::new(Mutex::new(vec![])));
+    assert!(shell_result(&rt).contains("not approve"), "asks (and AutoApprove(false) says no) by default");
+    Config::patch_file(&dir, |o| {
+        o.insert("approvals".into(), json!({"risky_commands": "allow"}));
+    })
+    .unwrap();
+    assert!(shell_result(&rt).contains("allowed-ran"), "the same session now runs it without asking");
+    let unattended = Arc::new(Runtime { unattended: true, ..Arc::try_unwrap(rt).ok().unwrap() });
+    assert!(shell_result(&unattended).contains("unattended"), "cron still refuses");
+    let _ = std::fs::remove_dir_all(dir);
+}

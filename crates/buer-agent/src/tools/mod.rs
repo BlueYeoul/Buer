@@ -124,8 +124,9 @@ impl Cx<'_> {
     /// Writes outside the workspace, Buer's home and configured roots need approval.
     pub fn check_writable(&self, path: &Path) -> Result<()> {
         let rt = &self.rt;
-        let ok = [&rt.cwd, &rt.cfg.workspace, &rt.cfg.home].into_iter().chain(rt.cfg.writable_roots.iter()).any(|r| path.starts_with(normalize(r)));
-        if ok {
+        let (approvals, roots) = rt.cfg.live_policy();
+        let ok = [&rt.cwd, &rt.cfg.workspace, &rt.cfg.home].into_iter().chain(roots.iter()).any(|r| path.starts_with(normalize(r)));
+        if ok || (!rt.unattended && approvals.outside_writes == crate::config::Ask::Allow) {
             return Ok(());
         }
         if rt.approver.approve("write outside allowed folders", &path.display().to_string()) {

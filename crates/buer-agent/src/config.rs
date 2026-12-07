@@ -65,6 +65,29 @@ pub struct Config {
     pub mac_helper: Option<PathBuf>,
     #[serde(default)]
     pub discord: DiscordConfig,
+    /// What Buer may do without asking in an interactive session (`buer setup`).
+    #[serde(default)]
+    pub approvals: Approvals,
+}
+
+/// `ask`: the front end asks each time (y/N). `allow`: go ahead without asking. Unattended runs
+/// (cron) never get either: they refuse what would need asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ask {
+    #[default]
+    Ask,
+    Allow,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Approvals {
+    /// Shell commands that match the risky list (rm -rf, sudo, git push, …).
+    #[serde(default)]
+    pub risky_commands: Ask,
+    /// Writes outside the workspace and `writable_roots`.
+    #[serde(default)]
+    pub outside_writes: Ask,
 }
 
 /// Discord bot settings. The bot token is not stored here: it comes from BUER_DISCORD_TOKEN
@@ -126,6 +149,7 @@ impl Config {
             voice: VoiceConfig { tts_dir, whisper_dir, voice: "F1".into(), language: None, steps: 8, speed: 1.05 },
             mac_helper: None,
             discord: DiscordConfig::default(),
+            approvals: Approvals::default(),
             home,
         }
     }
@@ -175,6 +199,28 @@ impl Config {
             }
         }
         all
+    }
+
+    /// The approval settings and writable folders as `config.json` has them now, so that a
+    /// change made in `buer setup` applies to sessions that are already running.
+    pub fn live_policy(&self) -> (Approvals, Vec<PathBuf>) {
+        let v: Option<serde_json::Value> = std::fs::read(self.home.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let approvals = v.as_ref().and_then(|v| serde_json::from_value(v["approvals"].clone()).ok()).unwrap_or_else(|| self.approvals.clone());
+        let roots = v.as_ref().and_then(|v| serde_json::from_value(v["writable_roots"].clone()).ok()).unwrap_or_else(|| self.writable_roots.clone());
+        (approvals, roots)
+    }
+
+    /// Change keys of `config.json` in place (other keys, and values that came from the
+    /// environment, are left as they are in the file).
+    pub fn patch_file(home: &Path, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Result<()> {
+        let path = home.join("config.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("read {}", path.display()))?)?;
+        let obj = v.as_object_mut().context("config.json is not an object")?;
+        f(obj);
+        let tmp = home.join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     pub fn memory_dir(&self) -> PathBuf {
