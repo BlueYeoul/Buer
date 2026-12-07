@@ -52,6 +52,9 @@ Discord. The "Permissions of" row switches back to the terminal's permissions if
 those. `install.sh` replaces Buer.app only when the helper changed, and macOS asks again after
 that.
 
+If the model scheduler is not running (after a reboot, say), the first model call starts it
+in the background (`~/.buer/logs/modeld.log`), and it loads Qwen before answering.
+
 Approval changes apply to running sessions at once. Unattended cron runs still refuse risky
 commands whatever the setting. Check everything with:
 
