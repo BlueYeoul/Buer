@@ -157,6 +157,7 @@ dependencies = [
  "buer-models",
  "buer-voice",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "tungstenite",
