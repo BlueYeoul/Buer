@@ -99,11 +99,21 @@ fn install_one(label: &str, args: &[&str], cfg: &Config, log_name: &str) -> Resu
     std::fs::write(&path, plist(label, &exe, args, &cfg.home, &logs.join(log_name)))?;
     let domain = format!("gui/{}", uid());
     let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
-    let out = launchctl(&["bootstrap", &domain, &path.display().to_string()]).context("run launchctl")?;
-    if !out.status.success() {
-        bail!("launchctl bootstrap {label}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    // bootout returns before the job is gone; bootstrapping too early fails with EIO.
+    let t = std::time::Instant::now();
+    while state(label).is_some() && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    Ok(())
+    let mut last = String::new();
+    for _ in 0..5 {
+        let out = launchctl(&["bootstrap", &domain, &path.display().to_string()]).context("run launchctl")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    bail!("launchctl bootstrap {label}: {last}")
 }
 
 fn uninstall_one(label: &str) -> Result<bool> {

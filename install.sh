@@ -139,7 +139,7 @@ fi
 # (Re)load the agents when they are new or the binary changed; an unchanged reinstall leaves
 # the running daemon (and the model it has loaded) alone.
 if (( service )); then
-  if [[ ! -f $agents/dev.buer.daemon.plist ]] || (( changed )); then
+  if [[ ! -f $agents/dev.buer.daemon.plist ]] || (( changed )) || ! launchctl print "gui/$(id -u)/dev.buer.daemon" >/dev/null 2>&1; then
     "$bin/buer" service install
   else
     say "Login agents already installed (buer service status)"
