@@ -23,7 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Handle `{"op":"image", "prompt":…, "model"?, "width"?, "height"?, "steps"?, "seed"?,
-/// "negative"?, "out"?, "timeout_secs"?}`.
+/// "negative"?, "out"?, "timeout_secs"?, "job"?}`. With `job`, the job's progress can be read
+/// meanwhile with `{"op":"job","id":job}` (see [`progress_line`]).
 pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &Value) -> Result<Value> {
     let prompt = req["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?;
     let enabled = sched.of_kind("image");
@@ -57,6 +58,7 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
     ];
 
     let t = Instant::now();
+    let _progress = req["job"].as_str().map(|id| Watch::start(sched.clone(), id, &name, &entry.backend, num("steps", 0)));
     let lease = sched.acquire(&name, Duration::from_secs(num("timeout_secs", 1800)))?;
     let waited = t.elapsed();
     let mut result = json!({"model": name});
@@ -104,6 +106,114 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
     Ok(result)
 }
 
+/// Keeps a job's progress in the scheduler while it runs: what an image server reports at
+/// `{endpoint}/progress`, or just the phase and elapsed time.
+struct Watch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    sched: Arc<Scheduler>,
+    id: String,
+}
+
+impl Watch {
+    fn start(sched: Arc<Scheduler>, id: &str, model: &str, backend: &BackendConfig, steps: u64) -> Watch {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let url = match backend {
+            BackendConfig::Server { endpoint, health_url, .. } => {
+                let base = endpoint.clone().unwrap_or_else(|| health_url.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
+                Some(format!("{}/progress", base.trim_end_matches('/')))
+            }
+            _ => None,
+        };
+        let (s2, stop2, id2, model) = (sched.clone(), stop.clone(), id.to_string(), model.to_string());
+        sched.set_job(id, json!({"model": model, "phase": "waiting", "elapsed": 0.0}));
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
+            let mut ran = false;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let reported = url.as_ref().and_then(|u| agent.get(u).call().ok()?.into_json::<Value>().ok());
+                let state = s2.status()["models"].as_array().and_then(|m| m.iter().find(|e| e["name"] == model.as_str()).map(|e| e["state"].as_str().unwrap_or("").to_string())).unwrap_or_default();
+                let mut v = match reported {
+                    Some(v) if v["phase"] != "idle" || ran => {
+                        ran |= v["phase"] != "loading";
+                        v
+                    }
+                    _ => json!({"phase": if state == "loaded" { if url.is_some() { "sending" } else { "running" } } else if state == "loading" { "starting" } else { "waiting" }, "steps": steps}),
+                };
+                v["model"] = json!(model);
+                v["job_elapsed"] = json!((t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                if !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    s2.set_job(&id2, v);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        Watch { stop, sched, id: id.to_string() }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.sched.end_job(&self.id);
+    }
+}
+
+/// Send an image request to modeld and call `on_progress` with the job's progress record
+/// about twice a second until it finishes.
+pub fn generate_watched(home: &Path, mut req: Value, on_progress: &mut dyn FnMut(&Value)) -> Result<Value> {
+    use crate::server::Client;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let id = format!("{}-{}", std::process::id(), now.as_nanos() % 1_000_000_000_000);
+    req["job"] = json!(id);
+    let mut c = Client::connect(home).context("modeld is not running (`buer models serve`, or `buer daemon`)")?;
+    let h = std::thread::spawn(move || c.call(req));
+    let mut poll = Client::connect(home);
+    while !h.is_finished() {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(Ok(v)) = poll.as_mut().map(|c| c.call(json!({"op": "job", "id": id}))) {
+            if !v.is_null() && !h.is_finished() {
+                on_progress(&v);
+            }
+        }
+    }
+    h.join().map_err(|_| anyhow::anyhow!("the image request thread panicked"))?
+}
+
+/// One line for a job's progress record, e.g. `qwen-image · step 12/40 · 21 s · about 49 s left`.
+pub fn progress_line(v: &Value) -> String {
+    let model = v["model"].as_str().unwrap_or("image");
+    let secs = |x: &Value| x.as_f64().map(|s| s.round() as u64);
+    let left = secs(&v["eta"]).map(|s| format!(" · about {} left", dur(s))).unwrap_or_default();
+    let total = secs(&v["job_elapsed"]).map(|s| format!(" · {}", dur(s))).unwrap_or_default();
+    let (step, steps) = (v["step"].as_u64().unwrap_or(0), v["steps"].as_u64().unwrap_or(0));
+    let what = match v["phase"].as_str().unwrap_or("") {
+        "waiting" => "waiting for memory".to_string(),
+        "starting" => "starting the model server".to_string(),
+        "loading" => match (v["part"].as_str(), v["done"].as_u64(), v["of"].as_u64()) {
+            (Some(p), Some(d), Some(n)) if n > 0 => format!("loading the {p} {d}/{n}"),
+            (Some(p), ..) => format!("loading the {p}"),
+            _ => "loading weights".to_string(),
+        },
+        "sending" => "sending the prompt".to_string(),
+        "text" => "reading the prompt".to_string(),
+        "denoise" => format!("step {step}/{steps}"),
+        "decode" => "decoding the image".to_string(),
+        "running" => "generating".to_string(),
+        other => other.to_string(),
+    };
+    format!("{model} · {what}{total}{left}")
+}
+
+/// `49 s`, `2 min 05 s`.
+pub fn dur(s: u64) -> String {
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {:02} s", s / 60, s % 60)
+    }
+}
+
 /// Run a job in its own process group, sampling the group's memory; returns the peak.
 fn run_job(args: &[String], env: &std::collections::BTreeMap<String, String>, cwd: Option<&Path>, log: &Path, timeout: Duration) -> Result<u64> {
     let (prog, rest) = args.split_first().context("empty command")?;
@@ -146,5 +256,19 @@ fn run_job(args: &[String], env: &std::collections::BTreeMap<String, String>, cw
             bail!("{prog} ran longer than {} s and was stopped", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_lines() {
+        let v = json!({"model": "qwen-image", "phase": "denoise", "step": 12, "steps": 40, "eta": 49.4, "job_elapsed": 21.0});
+        assert_eq!(progress_line(&v), "qwen-image · step 12/40 · 21 s · about 49 s left");
+        let v = json!({"model": "krea2", "phase": "loading", "part": "transformer", "done": 3, "of": 28, "job_elapsed": 75.0});
+        assert_eq!(progress_line(&v), "krea2 · loading the transformer 3/28 · 1 min 15 s");
+        assert_eq!(progress_line(&json!({"model": "m", "phase": "waiting"})), "m · waiting for memory");
     }
 }

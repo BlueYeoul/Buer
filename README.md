@@ -211,6 +211,12 @@ a `generate_image` tool.
 - **Servers:** Buer posts
   `{prompt, negative_prompt, width, height, steps, seed, out}` to `{endpoint}/generate`.
   The server answers with `{"path": …}` or `{"image": base64 PNG}`.
+- **Progress:** while a job runs, modeld polls `{endpoint}/progress` if the server has one
+  (`buer-image` does: phase, step/steps, elapsed, eta). `buer models image` shows it on one
+  line, e.g. `qwen-image · step 12/40 · 21 s · about 49 s left`. The chat UI shows it in
+  its spinner, and the Discord bot says when the model is loading and how long the image
+  will take. The estimate uses the pace of the steps after the first, plus the last
+  image's decode time.
 
 Qwen is set to `external` by default, so an image job can never free its memory. To let
 modeld stop Qwen when memory is needed and restart it on the next turn, run

@@ -348,11 +348,19 @@ impl QwenImage {
     }
 
     pub fn load_all(&mut self) -> Result<()> {
+        self.load_all_with(&mut |_, _, _| {})
+    }
+
+    /// Load everything; `part(name, done, of)` reports progress.
+    pub fn load_all_with(&mut self, part: &mut dyn FnMut(&str, usize, usize)) -> Result<()> {
         let gb = || crate::rt::footprint() as f64 / 1e9;
+        part("text encoder", 0, 0);
         self.load_te()?;
         let a = gb();
-        self.load_transformer(&mut |_, _| {})?;
+        part("transformer", 0, LAYERS);
+        self.load_transformer(&mut |d, n| part("transformer", d, n))?;
         let b = gb();
+        part("VAE", 0, 0);
         self.load_vae()?;
         eprintln!("buer-image: resident {:.1} GB (text encoder {a:.1}, transformer {:.1}, VAE {:.1})", gb(), b - a, gb() - b);
         Ok(())

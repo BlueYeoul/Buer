@@ -53,6 +53,9 @@ pub enum Event {
     Notice(String),
     /// One streamed piece of reasoning or of a tool call: progress only, nothing to print.
     Progress(Stage),
+    /// A running tool's live progress, replacing the previous one (an image job's record:
+    /// see `buer_models::image::progress_line`).
+    ToolStatus(serde_json::Value),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

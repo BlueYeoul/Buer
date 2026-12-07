@@ -1,7 +1,7 @@
 //! `generate_image`: text-to-image through modeld, which loads the image model when memory
 //! allows (unloading idle models first) and frees it afterwards.
 
-use super::{arg_str, Cx, Tool, ToolOutput};
+use super::{arg_str, Cx, Event, Tool, ToolOutput};
 use anyhow::{Context, Result};
 use buer_models::server::Client;
 use serde_json::{json, Value};
@@ -44,8 +44,8 @@ impl Tool for GenerateImage {
             cx.check_writable(&p)?;
             req["out"] = json!(p);
         }
-        let mut c = Client::connect(&cx.rt.cfg.home).context("the model scheduler is not running; start it with `buer models serve` (or run `buer daemon`, which includes it)")?;
-        let r = c.call(req)?;
+        Client::connect(&cx.rt.cfg.home).context("the model scheduler is not running; start it with `buer models serve` (or run `buer daemon`, which includes it)")?;
+        let r = buer_models::image::generate_watched(&cx.rt.cfg.home, req, &mut |v| cx.emit(Event::ToolStatus(v.clone())))?;
         let mut text = format!("Saved {} ({}, {} s", r["path"].as_str().unwrap_or("?"), r["model"].as_str().unwrap_or("?"), r["seconds"]);
         if r["waited_seconds"].as_f64().unwrap_or(0.0) >= 1.0 {
             text.push_str(&format!(", after waiting {} s for memory", r["waited_seconds"]));

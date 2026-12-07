@@ -115,7 +115,7 @@ impl Printer {
                 *in_text = true;
                 return;
             }
-            Event::Text(_) | Event::Progress(_) => return,
+            Event::Text(_) | Event::Progress(_) | Event::ToolStatus(_) => return,
             _ => {}
         }
         if *in_text {
@@ -128,7 +128,7 @@ impl Printer {
             Event::ToolEnd { name, ok, summary, .. } => writeln!(err, "{tag}\x1b[2m{} {name}: {}\x1b[0m", if ok { "✓" } else { "✗" }, summary),
             Event::Todos(t) => writeln!(err, "{tag}\x1b[36m{}\x1b[0m", tools::todos::render(&t)),
             Event::Notice(n) => writeln!(err, "{tag}\x1b[2m({n})\x1b[0m"),
-            Event::Text(_) | Event::Progress(_) => Ok(()),
+            Event::Text(_) | Event::Progress(_) | Event::ToolStatus(_) => Ok(()),
         };
     }
 }

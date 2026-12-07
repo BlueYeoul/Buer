@@ -43,7 +43,7 @@ fn runtime(llm: Arc<dyn Llm>, events: Arc<Mutex<Vec<(String, String)>>>) -> (Arc
         llm,
         approver: Arc::new(AutoApprove(false)),
         events: Arc::new(move |label: &str, e: Event| {
-            let s = match e { Event::ToolStart { name, .. } => format!("start:{name}"), Event::ToolEnd { name, ok, .. } => format!("end:{name}:{ok}"), Event::Todos(t) => format!("todos:{}", t.len()), Event::Text(_) | Event::Progress(_) => return, Event::Notice(n) => format!("notice:{n}") };
+            let s = match e { Event::ToolStart { name, .. } => format!("start:{name}"), Event::ToolEnd { name, ok, .. } => format!("end:{name}:{ok}"), Event::Todos(t) => format!("todos:{}", t.len()), Event::Text(_) | Event::Progress(_) | Event::ToolStatus(_) => return, Event::Notice(n) => format!("notice:{n}") };
             ev.lock().unwrap().push((label.to_string(), s));
         }),
         extra_tools: Mutex::new(vec![]),

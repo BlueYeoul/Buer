@@ -221,6 +221,15 @@ fn mime(name: &str) -> &'static str {
 }
 
 /// Split at line breaks (or hard-wrap long lines), keeping code fences balanced per part.
+/// `49초`, `1분 10초`.
+fn korean_dur(s: u64) -> String {
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s}초"),
+        (m, 0) => format!("{m}분"),
+        (m, s) => format!("{m}분 {s}초"),
+    }
+}
+
 pub fn split_message(text: &str, max: usize) -> Vec<String> {
     let text = if text.trim().is_empty() { "(no reply)" } else { text };
     let mut parts = vec![];
@@ -511,10 +520,32 @@ impl Bot {
             let approver: Arc<dyn Approver> = Arc::new(DiscordApprover { bot: bot.clone(), channel: channel.to_string(), one_at_a_time: Mutex::new(()) });
             let log = Arc::new(Mutex::new(Vec::<String>::new()));
             let l2 = log.clone();
-            let sink: tools::EventSink = Arc::new(move |_: &str, e: Event| {
-                if let Event::ToolStart { name, .. } = e {
+            // Image jobs take a minute or more: say when the model is loading and, once the
+            // first steps give a pace, how long the image will take.
+            let said = Arc::new(Mutex::new(String::new()));
+            let (rest, ch) = (bot.rest.clone(), channel.to_string());
+            let sink: tools::EventSink = Arc::new(move |_: &str, e: Event| match e {
+                Event::ToolStart { name, .. } => {
+                    said.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     l2.lock().unwrap_or_else(|e| e.into_inner()).push(name);
                 }
+                Event::ToolStatus(v) => {
+                    let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+                    let model = v["model"].as_str().unwrap_or("이미지 모델");
+                    let msg = match v["phase"].as_str().unwrap_or("") {
+                        "starting" | "loading" if said.is_empty() => Some(("load", format!("⏳ {model} 모델을 불러오는 중이에요 (보통 30초 안팎)."))),
+                        "denoise" if !said.contains("gen") && v["step"].as_u64().unwrap_or(0) >= 2 => v["eta"].as_f64().map(|eta| {
+                            let steps = v["steps"].as_u64().unwrap_or(0);
+                            ("gen", format!("🎨 {model}로 그리는 중 · {steps}스텝 · 약 {} 남았어요.", korean_dur(eta.round() as u64)))
+                        }),
+                        _ => None,
+                    };
+                    if let Some((key, text)) = msg {
+                        said.push_str(key);
+                        let _ = rest.send(&ch, &text);
+                    }
+                }
+                _ => {}
             });
             let rt = runtime(bot.cfg.clone(), bot.cfg.workspace.clone(), approver, sink, false, Some(bot.voice.clone()));
             let (rest, ch) = (bot.rest.clone(), channel.to_string());

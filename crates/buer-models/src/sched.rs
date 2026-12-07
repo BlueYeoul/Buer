@@ -152,6 +152,8 @@ pub struct Scheduler {
     reserve: u64,
     sys: Box<dyn SystemMemory>,
     started: Instant,
+    /// Live progress of running jobs (image generations), by job id.
+    jobs: Mutex<std::collections::BTreeMap<String, Value>>,
 }
 
 /// Use of a loaded model. Dropping it returns the model to the scheduler.
@@ -186,7 +188,20 @@ impl Scheduler {
             reserve,
             sys,
             started: Instant::now(),
+            jobs: Mutex::new(Default::default()),
         })
+    }
+
+    /// Record a running job's progress (replaces the previous record).
+    pub fn set_job(&self, id: &str, v: Value) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), v);
+    }
+    pub fn end_job(&self, id: &str) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+    /// A running job's progress, or null once it is over.
+    pub fn job(&self, id: &str) -> Value {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or(Value::Null)
     }
 
     pub fn budget(&self) -> u64 {
@@ -640,7 +655,8 @@ impl Scheduler {
         json!({
             "budget_mb": self.budget / MB, "used_mb": Self::used(&g) / MB, "reserve_mb": self.reserve / MB,
             "system_available_mb": self.sys.available() / MB, "physical_mb": mem::physical_bytes() / MB,
-            "waiting": g.waiting.len(), "models": models, "log": g.log.iter().rev().take(20).collect::<Vec<_>>(),
+            "waiting": g.waiting.len(), "models": models,
+            "jobs": self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| { let mut v = v.clone(); v["id"] = json!(k); v }).collect::<Vec<_>>(), "log": g.log.iter().rev().take(20).collect::<Vec<_>>(),
         })
     }
 }

@@ -912,6 +912,11 @@ impl Ui {
                 }
             }
             Event::Progress(_) => {}
+            Event::ToolStatus(v) => {
+                Self::close_text(&mut st);
+                let line = buer_models::image::progress_line(&v);
+                Self::spin(&mut st, &if sub { format!("[{}] {line}", label.trim_start_matches("buer>")) } else { line });
+            }
             Event::ToolStart { name, args } => {
                 Self::close_text(&mut st);
                 let brief = brief(&name, &args);

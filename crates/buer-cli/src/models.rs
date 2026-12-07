@@ -251,7 +251,25 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
                     req[k] = json!(v.parse::<u64>().with_context(|| format!("--{k}"))?);
                 }
             }
-            let r = call(&cfg, req)?;
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let mut last = String::new();
+            let r = buer_models::image::generate_watched(&cfg.home, req, &mut |v| {
+                let line = buer_models::image::progress_line(v);
+                if tty {
+                    eprint!("\r\x1b[2K{line}");
+                } else {
+                    // Logs: one line per phase (and every tenth step).
+                    let key = format!("{}{}{}", v["phase"], v["part"], v["step"].as_u64().unwrap_or(0) / 10);
+                    if key != last {
+                        eprintln!("{line}");
+                        last = key;
+                    }
+                }
+            });
+            if tty {
+                eprint!("\r\x1b[2K");
+            }
+            let r = r?;
             println!("{}  ({}, {} s{})", r["path"].as_str().unwrap_or(""), r["model"].as_str().unwrap_or(""), r["seconds"], r["peak_mb"].as_u64().map(|p| format!(", peak {}", gb(p))).unwrap_or_default());
             if let Some(w) = r["warning"].as_str() {
                 println!("note: {w}");

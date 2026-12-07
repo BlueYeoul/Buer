@@ -1,5 +1,6 @@
 //! `buer-image serve`: keep a model (Krea 2 Turbo or Qwen-Image 2.1) resident and answer Buer's image-server protocol on
-//! localhost. GET /health → {"ok":true}; POST /generate {prompt, width, height, steps, seed,
+//! localhost. GET /health → {"ok":true} once loaded (503 before); GET /progress → what it is
+//! doing (phase, step/steps, elapsed, eta in seconds); POST /generate {prompt, width, height, steps, seed,
 //! out} → {"path", "seed", "seconds", …}. One request at a time (the GPU is the bottleneck).
 
 use crate::krea2::{Gen, Krea2, Report};
@@ -9,6 +10,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
@@ -60,16 +63,17 @@ impl Engine {
             Engine::Qwen(_) => 32,
         }
     }
-    fn load_all(&mut self) -> Result<()> {
+    /// Load everything; `part(name, done, of)` reports progress (`of` 0: not counted).
+    fn load_all(&mut self, part: &mut dyn FnMut(&str, usize, usize)) -> Result<()> {
         match self {
-            Engine::Krea2(k) => k.load_all(),
-            Engine::Qwen(k) => k.load_all(),
+            Engine::Krea2(k) => k.load_all_with(part),
+            Engine::Qwen(k) => k.load_all_with(part),
         }
     }
-    pub fn generate(&mut self, g: &Gen, out: &std::path::Path) -> Result<Report> {
+    pub fn generate(&mut self, g: &Gen, out: &std::path::Path, on_step: &mut dyn FnMut(usize, usize)) -> Result<Report> {
         match self {
-            Engine::Krea2(k) => k.generate(g, out, &mut |_, _| {}),
-            Engine::Qwen(k) => k.generate(g, out, &mut |_, _| {}),
+            Engine::Krea2(k) => k.generate(g, out, on_step),
+            Engine::Qwen(k) => k.generate(g, out, on_step),
         }
     }
 }
@@ -102,17 +106,104 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         _ => bail!("unknown model {model} (available: krea2, qwen-image)"),
     };
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     eprintln!("buer-image: loading {} on {}", k.title(), k.device());
-    k.load_all()?;
+    // Requests are read on their own threads so /health and /progress answer while the GPU
+    // works; generations queue to this thread, which owns the model.
+    let prog = Arc::new(Mutex::new(Progress::default()));
+    prog.lock().unwrap().loading = Some((String::new(), 0, 0, t));
+    let (tx, rx) = mpsc::channel::<(TcpStream, Value)>();
+    {
+        let prog = prog.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(s) = s else { continue };
+                let (prog, tx) = (prog.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    if let Err(e) = route(&mut s, &prog, &tx) {
+                        let _ = respond(&mut s, 500, &json!({"error": format!("{e:#}")}));
+                    }
+                });
+            }
+        });
+    }
+    k.load_all(&mut |part, done, of| {
+        let mut p = prog.lock().unwrap();
+        let t0 = match &p.loading {
+            Some((name, _, _, t0)) if name == part => *t0,
+            _ => Instant::now(),
+        };
+        p.loading = Some((part.to_string(), done, of, t0));
+    })?;
+    {
+        let mut p = prog.lock().unwrap();
+        p.loading = None;
+        p.ready = true;
+    }
     eprintln!("buer-image: ready in {:.1}s on http://127.0.0.1:{port}", t.elapsed().as_secs_f64());
-    for s in listener.incoming() {
-        let Ok(mut s) = s else { continue };
-        if let Err(e) = handle(&mut k, &mut s) {
-            let _ = respond(&mut s, 500, &json!({"error": format!("{e:#}")}));
-        }
+    for (mut s, v) in rx {
+        let r = generate(&mut k, &v, &prog);
+        prog.lock().unwrap().job = None;
+        let _ = match r {
+            Ok((code, v)) => respond(&mut s, code, &v),
+            Err(e) => respond(&mut s, 500, &json!({"error": format!("{e:#}")})),
+        };
     }
     Ok(())
+}
+
+/// What the server is doing, for GET /progress.
+#[derive(Default)]
+struct Progress {
+    ready: bool,
+    /// While loading: (part, done, of, when the part started).
+    loading: Option<(String, usize, usize, Instant)>,
+    job: Option<Job>,
+    /// From the last image: seconds per step per image token, and decode seconds per pixel.
+    step_rate: Option<f64>,
+    decode_rate: Option<f64>,
+}
+
+struct Job {
+    started: Instant,
+    steps: usize,
+    done: usize,
+    tokens: usize,
+    pixels: usize,
+    /// When the first and the last step finished (decode starts after the last).
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Progress {
+    fn json(&self) -> Value {
+        if let Some((part, done, of, t0)) = &self.loading {
+            let el = t0.elapsed().as_secs_f64();
+            let eta = (*done > 0 && of > done).then(|| el / *done as f64 * (of - done) as f64);
+            return json!({"phase": "loading", "part": if part.is_empty() { None } else { Some(part) }, "done": done, "of": of, "eta": eta});
+        }
+        let Some(j) = &self.job else {
+            return json!({"phase": "idle", "ready": self.ready});
+        };
+        let el = j.started.elapsed().as_secs_f64();
+        let decode = self.decode_rate.map(|r| r * j.pixels as f64);
+        let (phase, eta) = if j.done == 0 {
+            ("text", self.step_rate.map(|r| r * j.tokens as f64 * j.steps as f64 + decode.unwrap_or(0.0)))
+        } else if j.done < j.steps {
+            // Pace from the steps after the first, which also paid for the prompt and warm-up;
+            // until then, the last image's pace if there was one.
+            let per = match (j.first, j.last) {
+                (Some(a), Some(b)) if j.done >= 2 => Some(b.duration_since(a).as_secs_f64() / (j.done - 1) as f64),
+                _ => self.step_rate.map(|r| r * j.tokens as f64),
+            };
+            let since = j.last.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+            ("denoise", per.map(|p| (p * (j.steps - j.done) as f64 - since).max(0.0) + decode.unwrap_or(0.0)))
+        } else {
+            ("decode", decode.map(|d| (d - j.last.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)).max(0.0)))
+        };
+        json!({"phase": phase, "step": j.done, "steps": j.steps, "elapsed": (el * 10.0).round() / 10.0, "eta": eta.map(|e| (e * 10.0).round() / 10.0)})
+    }
 }
 
 fn respond(s: &mut TcpStream, code: u16, v: &Value) -> Result<()> {
@@ -121,13 +212,14 @@ fn respond(s: &mut TcpStream, code: u16, v: &Value) -> Result<()> {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write!(s, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
     Ok(())
 }
 
-fn handle(k: &mut Engine, s: &mut TcpStream) -> Result<()> {
+fn route(s: &mut TcpStream, prog: &Arc<Mutex<Progress>>, tx: &mpsc::Sender<(TcpStream, Value)>) -> Result<()> {
     s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut r = BufReader::new(s.try_clone()?);
     let mut head = String::new();
@@ -151,26 +243,51 @@ fn handle(k: &mut Engine, s: &mut TcpStream) -> Result<()> {
     let mut body = vec![0u8; len.min(1 << 20)];
     r.read_exact(&mut body)?;
     match (req.method.unwrap_or(""), req.path.unwrap_or("")) {
-        ("GET", "/health") => respond(s, 200, &json!({"ok": true, "model": k.id(), "device": k.device()})),
+        // Not healthy until loaded, so the scheduler waits for the weights.
+        ("GET", "/health") => {
+            let ready = prog.lock().unwrap().ready;
+            respond(s, if ready { 200 } else { 503 }, &json!({"ok": ready}))
+        }
+        ("GET", "/progress") => {
+            let v = prog.lock().unwrap().json();
+            respond(s, 200, &v)
+        }
         ("POST", "/generate") => {
             let v: Value = serde_json::from_slice(&body).context("JSON body")?;
-            let prompt = v["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?.to_string();
-            let num = |key: &str, d: u64| v[key].as_u64().unwrap_or(d) as usize;
-            let mul = k.multiple();
-            let (w, h) = (num("width", 1024) / mul * mul, num("height", 1024) / mul * mul);
-            if !(256..=2048).contains(&w) || !(256..=2048).contains(&h) {
-                return respond(s, 400, &json!({"error": "width and height must be within 256..2048"}));
-            }
-            let steps = k.steps(v["steps"].as_u64());
-            let seed = v["seed"].as_u64().unwrap_or(0);
-            let out = match v["out"].as_str() {
-                Some(p) => PathBuf::from(p),
-                None => std::env::temp_dir().join(format!("{}-{seed}.png", k.id())),
-            };
-            let t = std::time::Instant::now();
-            let rep = k.generate(&Gen { prompt, width: w, height: h, steps, seed, latents: None }, &out)?;
-            respond(s, 200, &json!({"path": out, "seed": seed, "width": w, "height": h, "steps": steps, "seconds": t.elapsed().as_secs_f64(), "denoise_seconds": rep.denoise}))
+            tx.send((s.try_clone()?, v)).ok().context("the server is shutting down")
         }
         _ => respond(s, 404, &json!({"error": "not found"})),
     }
+}
+
+fn generate(k: &mut Engine, v: &Value, prog: &Arc<Mutex<Progress>>) -> Result<(u16, Value)> {
+    let prompt = v["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?.to_string();
+    let num = |key: &str, d: u64| v[key].as_u64().unwrap_or(d) as usize;
+    let mul = k.multiple();
+    let (w, h) = (num("width", 1024) / mul * mul, num("height", 1024) / mul * mul);
+    if !(256..=2048).contains(&w) || !(256..=2048).contains(&h) {
+        return Ok((400, json!({"error": "width and height must be within 256..2048"})));
+    }
+    let steps = k.steps(v["steps"].as_u64());
+    let seed = v["seed"].as_u64().unwrap_or(0);
+    let out = match v["out"].as_str() {
+        Some(p) => PathBuf::from(p),
+        None => std::env::temp_dir().join(format!("{}-{seed}.png", k.id())),
+    };
+    let t = Instant::now();
+    let tokens = (w / 16) * (h / 16);
+    prog.lock().unwrap().job = Some(Job { started: t, steps, done: 0, tokens, pixels: w * h, first: None, last: None });
+    let rep = k.generate(&Gen { prompt, width: w, height: h, steps, seed, latents: None }, &out, &mut |s, _| {
+        if let Some(j) = prog.lock().unwrap().job.as_mut() {
+            j.done = s + 1;
+            j.last = Some(Instant::now());
+            j.first = j.first.or(j.last);
+        }
+    })?;
+    {
+        let mut p = prog.lock().unwrap();
+        p.step_rate = Some(rep.denoise / steps as f64 / tokens as f64);
+        p.decode_rate = Some(rep.decode / (w * h) as f64);
+    }
+    Ok((200, json!({"path": out, "seed": seed, "width": w, "height": h, "steps": steps, "seconds": t.elapsed().as_secs_f64(), "denoise_seconds": rep.denoise})))
 }

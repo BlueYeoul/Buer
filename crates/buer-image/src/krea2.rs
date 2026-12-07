@@ -615,10 +615,18 @@ impl Krea2 {
 
     /// Load every part now (a server does this at start).
     pub fn load_all(&mut self) -> Result<()> {
+        self.load_all_with(&mut |_, _, _| {})
+    }
+
+    /// Load everything; `part(name, done, of)` reports progress.
+    pub fn load_all_with(&mut self, part: &mut dyn FnMut(&str, usize, usize)) -> Result<()> {
+        part("text encoder", 0, 0);
         if self.te.is_none() {
             self.te = Some(TextEncoder::load(&self.ops, &self.root).context("load the text encoder")?);
         }
-        self.load_transformer(&mut |_, _| {})?;
+        part("transformer", 0, LAYERS);
+        self.load_transformer(&mut |d, n| part("transformer", d, n))?;
+        part("VAE", 0, 0);
         if self.vae.is_none() {
             self.vae = Some(crate::vae::Decoder::load(&self.ops, &self.root.join("vae"))?);
         }

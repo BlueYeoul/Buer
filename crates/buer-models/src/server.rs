@@ -76,6 +76,7 @@ fn handle(req: &Value, sched: &Arc<Scheduler>, extra: &Handler, leases: &mut Vec
     match op {
         "ping" => Ok(json!({"pid": std::process::id()})),
         "status" => Ok(sched.status()),
+        "job" => Ok(sched.job(req["id"].as_str().context("id is required")?)),
         "acquire" => {
             let name = match req["endpoint"].as_str() {
                 Some(ep) => sched.find_endpoint(ep).with_context(|| format!("unknown model: nothing registered serves {ep}"))?,
