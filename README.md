@@ -17,6 +17,7 @@ The main model is a local OpenAI-compatible server (Qwen at `http://127.0.0.1:23
 | `crates/buer-kernels` | C, C++, Rust | NEON packed SGEMM, depthwise conv, layernorm, softmax, unary math |
 | `crates/buer-onnx` | Rust | Protobuf reader and an ONNX interpreter (about 45 ops, constant folding, pre-packed weights) |
 | `crates/buer-voice` | Rust | Supertonic-3 TTS and Whisper STT built on the two crates above; WAV I/O and resampling |
+| `crates/buer-image` | Rust, Metal, Obj-C++ | `buer-image`: Krea 2 image generation on the Apple GPU's matrix units (Metal 4 tensor ops) |
 | `crates/buer-models` | Rust | Model scheduler (modeld): memory budget, leases, eviction, process and daemon backends, image jobs |
 | `crates/buer-agent` | Rust | LLM client, agent loop, subagents, compaction, cron, journal, tools |
 | `crates/buer-cli` | Rust | The `buer` command |
@@ -200,9 +201,10 @@ Model types in `~/.buer/models.json`:
 | `external` | no: counted, never stopped | `qwen` (an older fastqwen, started by hand) |
 | `command` | runs once per job | `mflux-generate-qwen …` |
 
-To add an image model, take one of the two disabled templates, `qwen-image` (command)
-or `krea2` (server). Fill in the command or the server, then run `buer models enable NAME`.
-The agent then gets a `generate_image` tool.
+`krea2` runs Buer's own engine (below) and is enabled when its weights are downloaded. To
+add another image model, take the `qwen-image` template (command) or copy `krea2` (server),
+fill in the command or the server, then run `buer models enable NAME`. The agent then gets
+a `generate_image` tool.
 
 - **Commands:** `{prompt} {negative} {out} {width} {height} {steps} {seed}` in the
   arguments are filled in for each job.
@@ -217,6 +219,44 @@ modeld stop Qwen when memory is needed and restart it on the next turn, run
 Measured on this machine (64 GB): TTS 1.1 GB and loads in 79 ms; STT 4.7 GB in 277 ms; lfm
 2.5 GB in 3.5 s; fastqwen 5.1 GB resident (its FP8 weights page in from the mmap).
 Unloading the voice engines took modeld from 6.1 GB to 0.4 GB.
+
+## Image engine (`buer-image`)
+
+Krea 2 Turbo (a 12B single-stream DiT) runs natively on the GPU: no Python, no MLX.
+
+```bash
+hf download krea/Krea-2-Turbo                 # 33 GB
+buer models image "a cat under a red umbrella in a Seoul alley at night" --model krea2
+buer-image krea2 --prompt "…" --size 1024x1024 --seed 42 --out cat.png   # one-shot, no scheduler
+```
+
+- **Kernels** (`crates/buer-image/src/kernels`, built into a metallib at compile time):
+  - GEMM on the matrix units (`matmul2d`), 64×128 tiles, grouped rasterization: 32
+    TFLOPS bf16 with fp32 accumulation, the measured ceiling for bf16 on this GPU.
+  - Flash attention with grouped-query heads and the fused sigmoid output gate: 22 TFLOPS.
+    Also causal (text encoder) and batched (text fusion) variants.
+  - Fused modulated RMSNorm, q/k-norm + RoPE in place, SwiGLU, gated residual.
+  - The VAE decoder's convolutions as implicit GEMMs over zero-padded pixel-major
+    activations.
+- **Model:**
+  - Qwen3-VL text encoder with the 12 layer taps.
+  - Text fusion, 28 DiT blocks, flow-matching Euler (8 steps).
+  - The Wan-style VAE decoder. For one frame its causal 3D convolutions are exactly 2D.
+  - The template's padding tokens are dropped rather than masked: equivalent, and cheaper.
+  - A Qwen2 BPE tokenizer in Rust, identical to Hugging Face's on the tested prompts.
+- **Checked against diffusers** at each stage (bf16, same latents):
+  - text taps: cos 0.99993
+  - text features: cos 0.99998
+  - first velocity: cos 0.99997
+  - VAE output: cos 0.99991
+  - The images match visually.
+- **Speed at 1024×1024** (4,096 image tokens):
+  - 4.1 s per step, so 8 steps take about 34 s.
+  - The text encoder takes 0.1 s and the VAE 0.5 s.
+  - `buer-image serve` keeps everything resident, about 35 GB.
+  - Loading reads about 33 GB of weights: 27 s here, from an external drive with part of
+    it in the page cache. modeld starts the engine on demand and stops it when idle or when
+    memory is needed.
 
 ## Performance (Apple M5 Pro)
 

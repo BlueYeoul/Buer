@@ -113,6 +113,26 @@ fn default_ready() -> u64 {
     300
 }
 
+/// A program installed next to this one (`buer-image` beside `buer`), else its bare name.
+fn sibling_bin(name: &str) -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| std::fs::canonicalize(e).ok())
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The Krea 2 Turbo snapshot in the Hugging Face cache, if downloaded.
+pub fn krea2_weights() -> Option<PathBuf> {
+    let hf = std::env::var_os("HF_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface")))?;
+    let repo = hf.join("hub/models--krea--Krea-2-Turbo");
+    let rev = std::fs::read_to_string(repo.join("refs/main")).ok()?;
+    let p = repo.join("snapshots").join(rev.trim());
+    p.join("transformer").is_dir().then_some(p)
+}
+
 pub fn lfm_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("LFM_SOCKET_PATH") {
         return PathBuf::from(p);
@@ -171,16 +191,16 @@ impl ModelsConfig {
                 ModelEntry {
                     name: "krea2".into(),
                     kind: "image".into(),
-                    enabled: false,
-                    note: Some("Template for a Krea image model behind a local HTTP server. Put its start command and health URL here, then enable.".into()),
-                    policy: Policy { cost_mb: 16_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
+                    enabled: krea2_weights().is_some(),
+                    note: Some("Krea 2 Turbo on Buer's own Metal engine (buer-image): 8 steps, about 35 s for 1024x1024 on an M5 Pro once loaded. Weights: hf download krea/Krea-2-Turbo (33 GB).".into()),
+                    policy: Policy { cost_mb: 36_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
                     backend: BackendConfig::Server {
-                        cmd: vec!["krea-server".into(), "--port".into(), "7861".into()],
+                        cmd: vec![sibling_bin("buer-image"), "serve".into(), "--model".into(), "krea2".into(), "--port".into(), "7861".into()],
                         health_url: "http://127.0.0.1:7861/health".into(),
                         endpoint: Some("http://127.0.0.1:7861".into()),
                         env: BTreeMap::new(),
                         cwd: None,
-                        ready_timeout_secs: 600,
+                        ready_timeout_secs: 900,
                         adopt: false,
                     },
                 },

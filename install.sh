@@ -9,7 +9,7 @@
 #   --no-service    do not start Buer at login (buer service install)
 #   --models        also download the voice models (Supertonic-3 TTS, Whisper STT; about 3 GB)
 #
-# What it does: installs `buer` into ~/.local/bin and the macOS helper into
+# What it does: installs `buer` (and the `buer-image` engine) into ~/.local/bin and the macOS helper into
 # ~/Applications/Buer.app, then installs the login agents so `buer daemon` (scheduled jobs and
 # the model scheduler) and the Discord bot (once set up) keep running across reboots.
 # Nothing needs administrator rights.
@@ -92,12 +92,13 @@ if [[ -n $root ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
   say "Building Buer (the first build takes a few minutes)"
-  (cd "$root" && cargo build --release -p buer-cli --quiet)
+  (cd "$root" && cargo build --release -p buer-cli -p buer-image --quiet)
   mkdir -p "$root/target/swift-tmp"
   (cd "$root" && TMPDIR="$root/target/swift-tmp/" swift build -c release --package-path swift/BuerMac --scratch-path "$root/target/swift" >/dev/null)
   stage=$tmp/stage
   mkdir -p "$stage/bin"
   cp "$root/target/release/buer" "$stage/bin/buer"
+  cp "$root/target/release/buer-image" "$stage/bin/buer-image"
   cp "$root/target/swift/release/buer-mac" "$stage/bin/buer-mac"
   cp "$root/swift/BuerMac/Info.plist" "$stage/Info.plist"
 fi
@@ -107,6 +108,11 @@ mkdir -p "$bin"
 old=$(shasum -a 256 "$bin/buer" 2>/dev/null | cut -c1-64 || true)
 install -m 755 "$stage/bin/buer" "$bin/buer.new" && mv -f "$bin/buer.new" "$bin/buer"
 xattr -d com.apple.quarantine "$bin/buer" 2>/dev/null || true
+# The image engine (Krea 2 on Metal), started by the model scheduler on demand.
+if [[ -f "$stage/bin/buer-image" ]]; then
+  install -m 755 "$stage/bin/buer-image" "$bin/buer-image.new" && mv -f "$bin/buer-image.new" "$bin/buer-image"
+  xattr -d com.apple.quarantine "$bin/buer-image" 2>/dev/null || true
+fi
 changed=0
 [[ $old != $(shasum -a 256 "$bin/buer" | cut -c1-64) ]] && changed=1
 

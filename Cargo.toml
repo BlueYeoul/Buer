@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/buer-kernels", "crates/buer-onnx", "crates/buer-voice", "crates/buer-models", "crates/buer-agent", "crates/buer-cli"]
+members = ["crates/buer-kernels", "crates/buer-image", "crates/buer-onnx", "crates/buer-voice", "crates/buer-models", "crates/buer-agent", "crates/buer-cli"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,24 @@
+[package]
+name = "buer-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Image generation on the Apple GPU: Krea 2 and Qwen-Image engines with Metal tensor-op kernels"
+
+[dependencies]
+anyhow = "1"
+serde_json = { workspace = true }
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
+rayon = { workspace = true }
+flate2 = "1"
+crc32fast = "1"
+libc = "0.2"
+httparse = "1"
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "buer-image"
+path = "src/main.rs"

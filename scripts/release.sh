@@ -9,7 +9,7 @@ export PATH="$(brew --prefix rustup 2>/dev/null || true)/bin:$HOME/.cargo/bin:$P
 version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/buer-cli/Cargo.toml | head -1)
 [[ -n $version ]] || version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
 
-cargo build --release -p buer-cli --quiet
+cargo build --release -p buer-cli -p buer-image --quiet
 mkdir -p target/swift-tmp
 TMPDIR="$root/target/swift-tmp/" swift build -c release --package-path swift/BuerMac --scratch-path "$root/target/swift" >/dev/null
 
@@ -18,9 +18,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 out=$work/buer-macos-arm64
 rm -rf dist && mkdir -p dist "$out/bin"
-cp target/release/buer target/swift/release/buer-mac "$out/bin/"
-strip -x "$out/bin/buer" 2>/dev/null || true
-codesign --force --sign - "$out/bin/buer" >/dev/null 2>&1
+cp target/release/buer target/release/buer-image target/swift/release/buer-mac "$out/bin/"
+for b in buer buer-image; do
+  strip -x "$out/bin/$b" 2>/dev/null || true
+  codesign --force --sign - "$out/bin/$b" >/dev/null 2>&1
+done
 cp swift/BuerMac/Info.plist install.sh README.md "$out/"
 echo "$version" > "$out/VERSION"
 COPYFILE_DISABLE=1 tar -czf "$work/buer-macos-arm64.tar.gz" -C "$work" buer-macos-arm64

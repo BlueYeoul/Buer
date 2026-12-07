@@ -165,6 +165,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "buer-image"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "crc32fast",
+ "fancy-regex",
+ "flate2",
+ "httparse",
+ "libc",
+ "rayon",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "buer-kernels"
 version = "0.1.0"
 dependencies = [
