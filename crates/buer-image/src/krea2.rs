@@ -32,7 +32,7 @@ const SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
 const DROP: usize = 34;
 const MAX_TEXT: usize = 512;
 
-fn rd(x: f32) -> f32 {
+pub fn rd(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
 }
 
@@ -68,7 +68,7 @@ pub enum Lin {
 }
 
 impl Lin {
-    fn new(ops: &Ops, w: Buf, rows: usize, k: usize, int8: bool) -> Result<Lin> {
+    pub fn new(ops: &Ops, w: Buf, rows: usize, k: usize, int8: bool) -> Result<Lin> {
         if !int8 {
             return Ok(Lin::Bf16(w));
         }
@@ -83,12 +83,18 @@ impl Lin {
 
 /// y[m, n] = x[m, k] · wᵀ through the weight's own path.
 #[allow(clippy::too_many_arguments)]
-fn linear(ops: &Ops, x: M, w: &Lin, y: M, m: usize, n: usize, k: usize, s: &Scratch) {
+pub fn linear(ops: &Ops, x: M, w: &Lin, y: M, m: usize, n: usize, k: usize, s: &Scratch) {
+    linear_q(ops, x, w, y, m, n, k, &s.xq, &s.sx)
+}
+
+/// [`linear`] with explicit int8 activation scratch (`xq`: m·k bytes, `sx`: m f32).
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q(ops: &Ops, x: M, w: &Lin, y: M, m: usize, n: usize, k: usize, xq: &Buf, sx: &Buf) {
     match w {
         Lin::Bf16(b) => ops.gemm(x, M::bf16(b, k), y, m, n, k),
         Lin::Q8 { q, s: ws } => {
-            ops.quant_rows(x, M::i8(&s.xq, k), Arg(&s.sx, 0), m, k);
-            ops.gemm_q8(M::i8(&s.xq, k), Arg(&s.sx, 0), M::i8(q, k), Arg(ws, 0), y, m, n, k);
+            ops.quant_rows(x, M::i8(xq, k), Arg(sx, 0), m, k);
+            ops.gemm_q8(M::i8(xq, k), Arg(sx, 0), M::i8(q, k), Arg(ws, 0), y, m, n, k);
         }
     }
 }
@@ -205,10 +211,29 @@ struct TeLayer {
     kn: Buf,
 }
 
+/// Shape of a Qwen3(-VL) text model and which hidden states a pipeline reads from it.
+#[derive(Clone, Copy)]
+pub struct TeSpec {
+    pub d: usize,
+    pub ff: usize,
+    /// Weight-name prefix of the decoder layers' parent (`…layers.N`).
+    pub prefix: &'static str,
+    /// Tokenizer path relative to the snapshot root.
+    pub tokenizer: &'static str,
+    /// Hidden-state indices to keep (0 = embeddings, i = after layer i, pre-final-norm).
+    pub taps: &'static [usize],
+    /// Round the residual stream to bf16 after each add, as the bf16 reference does. Matters
+    /// for the last layer's massive activations (Qwen-Image 2.1 reads the last layer).
+    pub bf16_stream: bool,
+}
+
+pub const KREA_TE: TeSpec = TeSpec { d: TD, ff: TE_FF, prefix: "language_model", tokenizer: "tokenizer/tokenizer.json", taps: &TAPS, bf16_stream: false };
+
 pub struct TextEncoder {
     st: SafeTensors,
     layers: Vec<TeLayer>,
-    tok: Tokenizer,
+    pub tok: Tokenizer,
+    pub spec: TeSpec,
 }
 
 const TE_H: usize = 32;
@@ -218,13 +243,17 @@ const TE_THETA: f64 = 5_000_000.0;
 
 impl TextEncoder {
     pub fn load(ops: &Ops, root: &Path) -> Result<TextEncoder> {
+        Self::load_spec(ops, root, KREA_TE)
+    }
+
+    pub fn load_spec(ops: &Ops, root: &Path, spec: TeSpec) -> Result<TextEncoder> {
         let st = SafeTensors::open_dir(&root.join("text_encoder"))?;
-        let tok = Tokenizer::load(&root.join("tokenizer/tokenizer.json"))?;
+        let tok = Tokenizer::load(&root.join(spec.tokenizer))?;
         // Only layers up to the last tap run: layer i's output is hidden_states[i + 1].
-        let n = TAPS[NTAPS - 1];
+        let n = *spec.taps.iter().max().unwrap();
         let mut layers = vec![];
         for i in 0..n {
-            let p = format!("language_model.layers.{i}");
+            let p = format!("{}.layers.{i}", spec.prefix);
             let s = |x: &str| format!("{p}.{x}");
             layers.push(TeLayer {
                 qkv: stack_bf16(ops, &st, &[s("self_attn.q_proj.weight"), s("self_attn.k_proj.weight"), s("self_attn.v_proj.weight")])?,
@@ -237,11 +266,10 @@ impl TextEncoder {
                 kn: vec_f32(ops, &st, &s("self_attn.k_norm.weight"))?,
             });
         }
-        Ok(TextEncoder { st, layers, tok })
+        Ok(TextEncoder { st, layers, tok, spec })
     }
 
-    /// Token ids of the Krea 2 template for `prompt`, valid tokens only (pads dropped), and the
-    /// number of leading template tokens whose features are dropped.
+    /// Token ids of the Krea 2 template for `prompt`, valid tokens only (pads dropped).
     pub fn ids(&self, prompt: &str) -> Vec<u32> {
         let mut ids = self.tok.encode(&format!("{PREFIX}{prompt}"));
         ids.truncate(MAX_TEXT + DROP - 5);
@@ -249,24 +277,33 @@ impl TextEncoder {
         ids
     }
 
-    /// Tapped hidden states for the kept tokens: bf16 [(l - DROP) * 12, 2560], row t*12 + tap.
+    /// Krea 2: tapped hidden states for the kept tokens, bf16 [(l - DROP) * 12, 2560].
     pub fn encode(&self, ops: &Ops, ids: &[u32]) -> Result<(Buf, usize)> {
+        self.encode_drop(ops, ids, DROP)
+    }
+
+    /// Hidden states at the spec's taps for tokens `drop..`: bf16 [(l - drop) * ntaps, d],
+    /// row t*ntaps + tap.
+    pub fn encode_drop(&self, ops: &Ops, ids: &[u32], drop: usize) -> Result<(Buf, usize)> {
         let g = &ops.gpu;
+        let (td, ff, taps_at) = (self.spec.d, self.spec.ff, self.spec.taps);
+        let ntaps = taps_at.len();
         let l = ids.len();
-        if l <= DROP {
+        if l <= drop {
             bail!("prompt template too short");
         }
-        let lt = l - DROP;
+        let lt = l - drop;
         let qkvc = (TE_H + 2 * TE_KV) * 128;
+        let emb = format!("{}.embed_tokens.weight", self.spec.prefix);
         // embeddings (rows read straight from the file)
-        let x = g.buffer(l * TD * 4);
+        let x = g.buffer(l * td * 4);
         {
             let xs = x.slice_mut::<f32>();
-            let mut row = vec![0u8; TD * 2];
+            let mut row = vec![0u8; td * 2];
             for (t, &id) in ids.iter().enumerate() {
-                self.st.read_rows_raw("language_model.embed_tokens.weight", id as usize, 1, &mut row)?;
-                for j in 0..TD {
-                    xs[t * TD + j] = bf16_to_f32(u16::from_le_bytes([row[2 * j], row[2 * j + 1]]));
+                self.st.read_rows_raw(&emb, id as usize, 1, &mut row)?;
+                for j in 0..td {
+                    xs[t * td + j] = bf16_to_f32(u16::from_le_bytes([row[2 * j], row[2 * j + 1]]));
                 }
             }
         }
@@ -281,33 +318,42 @@ impl TextEncoder {
             }
         }
         let (cb, sb) = (g.upload(&cs), g.upload(&sn));
-        let n = g.buffer(l * TD * 2);
+        let n = g.buffer(l * td * 2);
         let qkv = g.buffer(l * qkvc * 2);
         let a = g.buffer(l * TE_H * 128 * 2);
-        let y = g.buffer(l * TD * 2);
-        let gu = g.buffer(l * 2 * TE_FF * 2);
-        let s = g.buffer(l * TE_FF * 2);
-        let taps = g.buffer(lt * NTAPS * TD * 2);
-        let xm = M::f32(&x, TD);
+        let y = g.buffer(l * td * 2);
+        let gu = g.buffer(l * 2 * ff * 2);
+        let s = g.buffer(l * ff * 2);
+        let taps = g.buffer(lt * ntaps * td * 2);
+        let xm = M::f32(&x, td);
+        let round = self.spec.bf16_stream;
         g.begin();
-        if let Some(k) = TAPS.iter().position(|&t| t == 0) {
-            ops.copy(xm.row(DROP), M::bf16(&taps, NTAPS * TD).col(k * TD), lt, TD);
+        if let Some(k) = taps_at.iter().position(|&t| t == 0) {
+            ops.copy(xm.row(drop), M::bf16(&taps, ntaps * td).col(k * td), lt, td);
         }
         for (i, ly) in self.layers.iter().enumerate() {
-            ops.rmsnorm(xm, &ly.ln1, M::bf16(&n, TD), l, TD, 1e-6, false, None);
-            ops.gemm(M::bf16(&n, TD), M::bf16(&ly.qkv, TD), M::bf16(&qkv, qkvc), l, qkvc, TD);
+            ops.rmsnorm(xm, &ly.ln1, M::bf16(&n, td), l, td, 1e-6, false, None);
+            ops.gemm(M::bf16(&n, td), M::bf16(&ly.qkv, td), M::bf16(&qkv, qkvc), l, qkvc, td);
             let q = M::bf16(&qkv, qkvc);
             ops.qk_norm_rope(q, &ly.qn, &ly.kn, Some((&cb, &sb)), l, TE_H, TE_KV, 1e-6, false, false);
             ops.attn(q, q.col(TE_H * 128), q.col((TE_H + TE_KV) * 128), M::bf16(&a, TE_H * 128), None, l, l, TE_H, TE_KV, Batch { causal: true, ..Default::default() });
-            ops.gemm(M::bf16(&a, TE_H * 128), M::bf16(&ly.o, TE_H * 128), M::bf16(&y, TD), l, TD, TE_H * 128);
-            ops.residual(xm, M::bf16(&y, TD), None, l, TD);
-            ops.rmsnorm(xm, &ly.ln2, M::bf16(&n, TD), l, TD, 1e-6, false, None);
-            ops.gemm(M::bf16(&n, TD), M::bf16(&ly.gu, TD), M::bf16(&gu, 2 * TE_FF), l, 2 * TE_FF, TD);
-            ops.silu_mul(M::bf16(&gu, 2 * TE_FF), M::bf16(&s, TE_FF), l, TE_FF);
-            ops.gemm(M::bf16(&s, TE_FF), M::bf16(&ly.down, TE_FF), M::bf16(&y, TD), l, TD, TE_FF);
-            ops.residual(xm, M::bf16(&y, TD), None, l, TD);
-            if let Some(k) = TAPS.iter().position(|&t| t == i + 1) {
-                ops.copy(xm.row(DROP), M::bf16(&taps, NTAPS * TD).col(k * TD), lt, TD);
+            ops.gemm(M::bf16(&a, TE_H * 128), M::bf16(&ly.o, TE_H * 128), M::bf16(&y, td), l, td, TE_H * 128);
+            ops.residual(xm, M::bf16(&y, td), None, l, td);
+            if round {
+                ops.copy(xm, M::bf16(&n, td), l, td);
+                ops.copy(M::bf16(&n, td), xm, l, td);
+            }
+            ops.rmsnorm(xm, &ly.ln2, M::bf16(&n, td), l, td, 1e-6, false, None);
+            ops.gemm(M::bf16(&n, td), M::bf16(&ly.gu, td), M::bf16(&gu, 2 * ff), l, 2 * ff, td);
+            ops.silu_mul(M::bf16(&gu, 2 * ff), M::bf16(&s, ff), l, ff);
+            ops.gemm(M::bf16(&s, ff), M::bf16(&ly.down, ff), M::bf16(&y, td), l, td, ff);
+            ops.residual(xm, M::bf16(&y, td), None, l, td);
+            if round {
+                ops.copy(xm, M::bf16(&n, td), l, td);
+                ops.copy(M::bf16(&n, td), xm, l, td);
+            }
+            if let Some(k) = taps_at.iter().position(|&t| t == i + 1) {
+                ops.copy(xm.row(drop), M::bf16(&taps, ntaps * td).col(k * td), lt, td);
             }
         }
         g.finish()?;
@@ -479,7 +525,7 @@ pub fn dump(name: &str, v: &[f32]) {
     }
 }
 
-fn gelu_tanh(v: f32) -> f32 {
+pub fn gelu_tanh(v: f32) -> f32 {
     0.5 * v * (1.0 + (0.797_884_6_f32 * (v + 0.044715 * v * v * v)).tanh())
 }
 

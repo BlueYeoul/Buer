@@ -124,13 +124,33 @@ fn sibling_bin(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// The Krea 2 Turbo snapshot in the Hugging Face cache, if downloaded.
-pub fn krea2_weights() -> Option<PathBuf> {
+/// A diffusers snapshot in the Hugging Face cache (`org--name`), if its transformer is there.
+fn hf_snapshot(repo: &str) -> Option<PathBuf> {
     let hf = std::env::var_os("HF_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface")))?;
-    let repo = hf.join("hub/models--krea--Krea-2-Turbo");
+    let repo = hf.join(format!("hub/models--{repo}"));
     let rev = std::fs::read_to_string(repo.join("refs/main")).ok()?;
     let p = repo.join("snapshots").join(rev.trim());
     p.join("transformer").is_dir().then_some(p)
+}
+
+/// The Krea 2 Turbo snapshot in the Hugging Face cache, if downloaded.
+pub fn krea2_weights() -> Option<PathBuf> {
+    hf_snapshot("krea--Krea-2-Turbo")
+}
+
+/// The Qwen-Image 2.1 snapshot in the Hugging Face cache, if downloaded (complete: the
+/// transformer's weight files are present, not only its index).
+pub fn qwen_image_weights() -> Option<PathBuf> {
+    hf_snapshot("Qwen--Qwen-Image-2.1").filter(|p| std::fs::read_dir(p.join("transformer")).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "safetensors")).count() >= 2).unwrap_or(false))
+}
+
+/// Image models that buer-image serves: (models.json name, weights).
+pub fn image_engine_weights(name: &str) -> Option<PathBuf> {
+    match name {
+        "krea2" => krea2_weights(),
+        "qwen-image" => qwen_image_weights(),
+        _ => None,
+    }
 }
 
 pub fn lfm_socket() -> PathBuf {
@@ -149,7 +169,6 @@ impl ModelsConfig {
     pub fn defaults(llm_base: &str) -> ModelsConfig {
         let base = llm_base.trim_end_matches('/');
         let p = |cost_mb, priority, idle_secs| Policy { cost_mb, priority, idle_secs, pinned: false, transient: false };
-        let job = |cost_mb| Policy { cost_mb, priority: 0, idle_secs: 0, pinned: false, transient: true };
         ModelsConfig {
             budget_gb: None,
             reserve_gb: default_reserve(),
@@ -179,13 +198,17 @@ impl ModelsConfig {
                 ModelEntry {
                     name: "qwen-image".into(),
                     kind: "image".into(),
-                    enabled: false,
-                    note: Some("Template for Qwen-Image through mflux (pip install mflux). Check the flags of your installed version, set cost_mb from a real run, then enable.".into()),
-                    policy: job(24_000),
-                    backend: BackendConfig::Command {
-                        cmd: ["mflux-generate-qwen", "--prompt", "{prompt}", "--output", "{out}", "--width", "{width}", "--height", "{height}", "--steps", "{steps}", "--seed", "{seed}", "-q", "8"].map(String::from).to_vec(),
+                    enabled: qwen_image_weights().is_some(),
+                    note: Some("Qwen-Image 2.1 on Buer's own Metal engine (buer-image): 40 steps, text keys and values cached once per prompt, DiT in int8; about 70 s for 1024x1024 on an M5 Pro once loaded (36 GB resident, 45 GB peak). Weights: hf download Qwen/Qwen-Image-2.1 (33 GB).".into()),
+                    policy: Policy { cost_mb: 42_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
+                    backend: BackendConfig::Server {
+                        cmd: vec![sibling_bin("buer-image"), "serve".into(), "--model".into(), "qwen-image".into(), "--port".into(), "7862".into(), "--int8".into()],
+                        health_url: "http://127.0.0.1:7862/health".into(),
+                        endpoint: Some("http://127.0.0.1:7862".into()),
                         env: BTreeMap::new(),
                         cwd: None,
+                        ready_timeout_secs: 900,
+                        adopt: false,
                     },
                 },
                 ModelEntry {

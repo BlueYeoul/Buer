@@ -192,11 +192,12 @@ pub fn external_paths(cfg: &Config) -> Vec<String> {
         }
         // Image engines read their weights from the Hugging Face cache, which may be a link to
         // an external volume: the first background read waits on the same macOS dialog.
-        if m["name"].as_str() == Some("krea2") {
-            let weight = buer_models::config::krea2_weights().and_then(|p| std::fs::read_dir(p.join("transformer")).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "safetensors")));
+        let name = m["name"].as_str().unwrap_or("?");
+        if let Some(root) = buer_models::config::image_engine_weights(name) {
+            let weight = Some(root).and_then(|p| std::fs::read_dir(p.join("transformer")).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "safetensors")));
             if let Some(real) = weight.and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| p.parent().map(|d| d.to_path_buf())) {
                 if real.starts_with("/Volumes/") {
-                    out.push(format!("krea2: its weights are on an external volume ({}); started in the background, buer-image waits until macOS's prompt to read that volume is answered, and loads at that disk's speed. Moving the weights to the internal disk avoids both.", real.display()));
+                    out.push(format!("{name}: its weights are on an external volume ({}); started in the background, buer-image waits until macOS's prompt to read that volume is answered, and loads at that disk's speed. Moving the weights to the internal disk avoids both.", real.display()));
                 }
             }
         }

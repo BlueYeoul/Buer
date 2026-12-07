@@ -162,3 +162,10 @@ pub fn f32_to_bf16(x: f32) -> u16 {
 pub fn bf16_to_f32(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
+
+/// This process's physical memory footprint in bytes (what Activity Monitor shows).
+pub fn footprint() -> u64 {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t) };
+    if rc == 0 { info.ri_phys_footprint } else { 0 }
+}

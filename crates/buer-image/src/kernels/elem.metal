@@ -18,7 +18,8 @@ struct NormArgs {
   uint D, ldx, ldy;
   float eps;
   uint wplus;   // 1: the weight is zero-centered (1 + w)
-  uint mod;     // 1: y = norm(x) * (1 + scale) + shift, with scale/shift f32 vectors of D
+  uint mod;     // 1: y = norm(x) * (1 + scale) + shift, with scale/shift f32 vectors of D; 2: scale only
+  uint layer;   // 1: LayerNorm without affine (mean removed, weight ignored)
 };
 
 // y (bf16) = rmsnorm(x) [* (1+scale) + shift]. x is f32 (the residual stream) or bf16.
@@ -28,14 +29,21 @@ kernel void rmsnorm(device const TX* x [[buffer(0)]], device const float* w [[bu
                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
   threadgroup float red[32];
   device const TX* xr = x + (ulong)row * a.ldx;
+  float mu = 0;
+  if (a.layer) {
+    float s = 0;
+    for (uint i = tid; i < a.D; i += nt) s += float(xr[i]);
+    mu = block_sum(s, red, tid, nt) / a.D;
+  }
   float ss = 0;
-  for (uint i = tid; i < a.D; i += nt) { float v = float(xr[i]); ss += v * v; }
+  for (uint i = tid; i < a.D; i += nt) { float v = float(xr[i]) - mu; ss += v * v; }
   float r = rsqrt(block_sum(ss, red, tid, nt) / a.D + a.eps);
   device bfloat* yr = y + (ulong)row * a.ldy;
   for (uint i = tid; i < a.D; i += nt) {
-    float wv = a.wplus ? w[i] + 1.0f : w[i];
-    float v = float(xr[i]) * r * wv;
-    if (a.mod) v = float(bfloat(v)) * (1.0f + scale[i]) + shift[i];
+    float wv = a.layer ? 1.0f : (a.wplus ? w[i] + 1.0f : w[i]);
+    float v = (float(xr[i]) - mu) * r * wv;
+    if (a.mod == 1) v = float(bfloat(v)) * (1.0f + scale[i]) + shift[i];
+    else if (a.mod == 2) v = float(bfloat(v)) * (1.0f + scale[i]);
     yr[i] = bfloat(v);
   }
 }
@@ -146,3 +154,109 @@ template [[host_name("copy_f32_bf16")]] kernel void copy2d<float, bfloat>(device
 template [[host_name("copy_bf16_f32")]] kernel void copy2d<bfloat, float>(device const bfloat*, device float*, constant CopyArgs&, uint2);
 template [[host_name("copy_bf16_bf16")]] kernel void copy2d<bfloat, bfloat>(device const bfloat*, device bfloat*, constant CopyArgs&, uint2);
 template [[host_name("copy_f32_f32")]] kernel void copy2d<float, float>(device const float*, device float*, constant CopyArgs&, uint2);
+
+// ---- fused row kernels for the int8 DiT path (one threadgroup of up to 1024 threads per row;
+// each thread keeps its slice of the row in registers, so the row is read once).
+
+inline float block_max(float v, threadgroup float* red, uint tid, uint nt) {
+  v = simd_max(v);
+  if ((tid & 31) == 0) red[tid >> 5] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float s = 0;
+  for (uint i = 0; i < (nt + 31) / 32; ++i) s = max(s, red[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return s;
+}
+
+struct FuseArgs {
+  uint D, ldx, ldy, ldo;
+  float eps;
+  uint res;  // 1: x += gate * y first (x is written back)
+  uint q8;   // 1: output int8 with a per-row scale (absmax / 127); 0: bf16
+};
+
+constant constexpr int FVPT = 8;
+
+// x [+= gate*y]; out = LayerNorm(x) (no affine) * (1 + scale), bf16-rounded like the pipeline,
+// then optionally quantized for the next int8 linear.
+kernel void res_ln(device float* x [[buffer(0)]], device const bfloat* y [[buffer(1)]], device const float* gate [[buffer(2)]],
+                   device const float* scale [[buffer(3)]], device bfloat* ob [[buffer(4)]], device int8_t* oq [[buffer(5)]],
+                   device float* sx [[buffer(6)]], constant FuseArgs& a [[buffer(7)]],
+                   uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+  threadgroup float red[32];
+  device float* xr = x + (ulong)row * a.ldx;
+  device const bfloat* yr = y + (ulong)row * a.ldy;
+  float v[FVPT];
+  float s = 0;
+#pragma unroll
+  for (int j = 0; j < FVPT; ++j) {
+    uint i = tid + j * nt;
+    v[j] = 0;
+    if (i < a.D) {
+      float t = xr[i];
+      if (a.res) { t += gate[i] * float(yr[i]); xr[i] = t; }
+      v[j] = t;
+      s += t;
+    }
+  }
+  const float mu = block_sum(s, red, tid, nt) / a.D;
+  float ss = 0;
+#pragma unroll
+  for (int j = 0; j < FVPT; ++j) if (tid + j * nt < a.D) { float d = v[j] - mu; ss += d * d; }
+  const float r = rsqrt(block_sum(ss, red, tid, nt) / a.D + a.eps);
+  float m = 0;
+#pragma unroll
+  for (int j = 0; j < FVPT; ++j) {
+    uint i = tid + j * nt;
+    if (i < a.D) {
+      float n = float(bfloat(float(bfloat((v[j] - mu) * r)) * (1.0f + scale[i])));
+      v[j] = n;
+      m = max(m, abs(n));
+    }
+  }
+  if (!a.q8) {
+#pragma unroll
+    for (int j = 0; j < FVPT; ++j) { uint i = tid + j * nt; if (i < a.D) ob[(ulong)row * a.ldo + i] = bfloat(v[j]); }
+    return;
+  }
+  m = block_max(m, red, tid, nt);
+  const float sc = m > 0 ? m / 127.0f : 1.0f, inv = 1.0f / sc;
+#pragma unroll
+  for (int j = 0; j < FVPT; ++j) { uint i = tid + j * nt; if (i < a.D) oq[(ulong)row * a.ldo + i] = int8_t(clamp(rint(v[j] * inv), -127.0f, 127.0f)); }
+  if (tid == 0) sx[row] = sc;
+}
+
+struct SQArgs { uint D, ldx, ldo; uint q8; };
+constant constexpr int SVPT = 16;
+
+// out = silu(g) * u over [g | u] rows (bf16-rounded like the pipeline), optionally int8-quantized.
+kernel void silu_mul_q(device const bfloat* gu [[buffer(0)]], device bfloat* ob [[buffer(1)]], device int8_t* oq [[buffer(2)]],
+                       device float* sx [[buffer(3)]], constant SQArgs& a [[buffer(4)]],
+                       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+  threadgroup float red[32];
+  device const bfloat* g = gu + (ulong)row * a.ldx;
+  float v[SVPT];
+  float m = 0;
+#pragma unroll
+  for (int j = 0; j < SVPT; ++j) {
+    uint i = tid + j * nt;
+    v[j] = 0;
+    if (i < a.D) {
+      float gv = float(g[i]), uv = float(g[a.D + i]);
+      gv = float(bfloat(gv / (1.0f + fast::exp(-gv))));
+      float n = float(bfloat(gv * uv));
+      v[j] = n;
+      m = max(m, abs(n));
+    }
+  }
+  if (!a.q8) {
+#pragma unroll
+    for (int j = 0; j < SVPT; ++j) { uint i = tid + j * nt; if (i < a.D) ob[(ulong)row * a.ldo + i] = bfloat(v[j]); }
+    return;
+  }
+  m = block_max(m, red, tid, nt);
+  const float sc = m > 0 ? m / 127.0f : 1.0f, inv = 1.0f / sc;
+#pragma unroll
+  for (int j = 0; j < SVPT; ++j) { uint i = tid + j * nt; if (i < a.D) oq[(ulong)row * a.ldo + i] = int8_t(clamp(rint(v[j] * inv), -127.0f, 127.0f)); }
+  if (tid == 0) sx[row] = sc;
+}

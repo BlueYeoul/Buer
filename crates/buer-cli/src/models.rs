@@ -34,7 +34,7 @@ pub const HELP: &str = "buer models — keep Buer's models within a memory budge
 Model types in models.json: builtin (voice engines), lfm (LFM3-VL/d1 daemon), server (a
 process Buer starts and stops; HTTP health check), external (counted, never stopped),
 command (an image CLI run per job; {prompt} {out} {width} {height} {steps} {seed} are filled).
-qwen-image and krea2 entries are disabled templates: fill in the command, then enable.";
+qwen-image (Qwen-Image 2.1) and krea2 (Krea 2 Turbo) run on buer-image; they are enabled\nwhen their weights are in the Hugging Face cache (hf download Qwen/Qwen-Image-2.1, krea/Krea-2-Turbo).";
 
 /// The models.json Buer would use (written with defaults on first use).
 pub fn config(cfg: &Config) -> Result<ModelsConfig> {

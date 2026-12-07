@@ -297,3 +297,30 @@ fn int8_gemm_matches_quantized_reference() {
     close("int8 gemm vs quantized reference", y.slice::<f32>(), &want, 2e-2);
     close("int8 gemm vs exact", y.slice::<f32>(), &exact, 5e-2);
 }
+
+#[test]
+fn layernorm_scale_only() {
+    let ops = Ops::new().unwrap();
+    let gpu = &ops.gpu;
+    let mut rng = Rng(11);
+    let (l, d) = (29usize, 4096usize);
+    let x: Vec<f32> = (0..l * d).map(|_| rng.f() * 4.0 + 1.5).collect();
+    let sc: Vec<f32> = (0..d).map(|_| rng.f() * 0.5).collect();
+    let (xb, sb) = (gpu.upload(&x), gpu.upload(&sc));
+    let (y1, y2) = (gpu.buffer(l * d * 2), gpu.buffer(l * d * 2));
+    gpu.begin();
+    ops.layernorm(M::f32(&xb, d), M::bf16(&y1, d), l, d, 1e-6, Some(Arg(&sb, 0)));
+    ops.layernorm(M::f32(&xb, d), M::bf16(&y2, d), l, d, 1e-6, None);
+    gpu.finish().unwrap();
+    let (mut w1, mut w2) = (vec![], vec![]);
+    for t in 0..l {
+        let row = &x[t * d..(t + 1) * d];
+        let mu = row.iter().sum::<f32>() / d as f32;
+        let var = row.iter().map(|v| (v - mu) * (v - mu)).sum::<f32>() / d as f32;
+        let rr = 1.0 / (var + 1e-6).sqrt();
+        w1.extend((0..d).map(|i| r((row[i] - mu) * rr) * (1.0 + sc[i])));
+        w2.extend((0..d).map(|i| (row[i] - mu) * rr));
+    }
+    close("layernorm scale", &bf(y1.slice::<u16>()), &w1, 1e-2);
+    close("layernorm plain", &bf(y2.slice::<u16>()), &w2, 1e-2);
+}

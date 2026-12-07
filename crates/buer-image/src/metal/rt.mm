@@ -74,10 +74,15 @@ void* bim_contents(void* buf) { return ((__bridge id<MTLBuffer>)buf).contents; }
 size_t bim_length(void* buf) { return ((__bridge id<MTLBuffer>)buf).length; }
 void bim_buffer_free(void* buf) { if (buf) CFRelease(buf); }
 
+// The command buffer and encoder are autoreleased objects. Callers are Rust threads with no
+// autorelease pool, so without these local pools every command buffer, and every buffer it
+// retained, would stay alive until the process exits.
 void bim_begin(void* ctx) {
-  Ctx* c = (Ctx*)ctx;
-  c->cb = [c->q commandBuffer];
-  c->enc = [c->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+  @autoreleasepool {
+    Ctx* c = (Ctx*)ctx;
+    c->cb = [c->q commandBuffer];
+    c->enc = [c->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+  }
 }
 
 /// One dispatch: buffers at indices 0..nbuf-1 (with byte offsets), optional constant bytes at
@@ -97,16 +102,18 @@ void bim_dispatch(void* ctx, void* pipe, void* const* bufs, const size_t* offs, 
 
 /// Finish the command buffer and wait. Returns 0, or 1 with the error text.
 int bim_commit_wait(void* ctx, char* err, size_t errlen) {
-  Ctx* c = (Ctx*)ctx;
-  [c->enc endEncoding];
-  [c->cb commit];
-  [c->cb waitUntilCompleted];
-  c->last_gpu_ms = (c->cb.GPUEndTime - c->cb.GPUStartTime) * 1000.0;
-  int rc = 0;
-  if (c->cb.error) { set_err(err, errlen, c->cb.error.localizedDescription); rc = 1; }
-  c->enc = nil;
-  c->cb = nil;
-  return rc;
+  @autoreleasepool {
+    Ctx* c = (Ctx*)ctx;
+    [c->enc endEncoding];
+    [c->cb commit];
+    [c->cb waitUntilCompleted];
+    c->last_gpu_ms = (c->cb.GPUEndTime - c->cb.GPUStartTime) * 1000.0;
+    int rc = 0;
+    if (c->cb.error) { set_err(err, errlen, c->cb.error.localizedDescription); rc = 1; }
+    c->enc = nil;
+    c->cb = nil;
+    return rc;
+  }
 }
 
 double bim_last_gpu_ms(void* ctx) { return ((Ctx*)ctx)->last_gpu_ms; }

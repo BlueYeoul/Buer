@@ -14,7 +14,8 @@ struct GArgs {
 fn bench_gemm() -> Result<()> {
     let gpu = Gpu::new()?;
     println!("device: {}", gpu.name());
-    let (m, n, k) = (4096usize, 6144usize, 6144usize);
+    let env = |key: &str, d: usize| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (m, n, k) = (env("M", 4096), env("N", 6144), env("K", 6144));
     let x = gpu.buffer(m * k * 2);
     let w = gpu.buffer(n * k * 2);
     for (i, v) in x.slice_mut::<u16>().iter_mut().enumerate() { *v = f32_to_bf16(((i % 97) as f32 - 48.0) / 200.0) }
@@ -22,7 +23,7 @@ fn bench_gemm() -> Result<()> {
     let y = gpu.buffer(m * n * 4);
     let a = GArgs { m: m as u32, n: n as u32, k: k as u32 };
     let flops = 2.0 * m as f64 * n as f64 * k as f64;
-    for (name, bm, bn, sg) in [("p_bf16", 64u32, 128u32, 4u32), ("p_bf16_relax", 64, 128, 4), ("p_bf16_out16", 64, 128, 4), ("p_f16_relax", 64, 128, 4), ("p_f16_out16", 64, 128, 4), ("p_i8", 64, 128, 4), ("p_i8_128", 128, 128, 8), ("p_bf16_i8w", 64, 128, 4), ("p_f16_i8w", 64, 128, 4), ("p_i8_bf16w", 64, 128, 4), ("gemm_f32", 64, 128, 4)] {
+    for (name, bm, bn, sg) in [("p_bf16", 64u32, 128u32, 4u32), ("p_bf16_relax", 64, 128, 4), ("p_bf16_out16", 64, 128, 4), ("p_f16_relax", 64, 128, 4), ("p_f16_out16", 64, 128, 4), ("p_i8", 64, 128, 4), ("p_i8_128", 128, 128, 8), ("p_i8_128x64", 128, 64, 4), ("p_i8_64x256", 64, 256, 8), ("p_i8_128x128_4", 128, 128, 4), ("p_i8_64x128_2", 64, 128, 2), ("p_i8_32x128_2", 32, 128, 2), ("p_bf16_i8w", 64, 128, 4), ("p_f16_i8w", 64, 128, 4), ("p_i8_bf16w", 64, 128, 4), ("gemm_f32", 64, 128, 4)] {
         let p = match gpu.pipe(name) { Ok(p) => p, Err(e) => { println!("{name:16} {e}"); continue } };
         let grid = [(n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1];
         let mut best = f64::MAX;
@@ -49,7 +50,8 @@ fn bench_attn() -> Result<()> {
     use buer_image::rt::Arg;
     let ops = Ops::new()?;
     let g = &ops.gpu;
-    let (l, h, hkv) = (4126usize, 48usize, 12usize);
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (l, h, hkv) = (env("L", 4126), env("H", 48), env("HKV", 12));
     let ld = (h + 2 * hkv) * 128;
     let qkv: Vec<u16> = (0..l * ld).map(|i| f32_to_bf16((((i * 2654435761) % 1000) as f32 / 1000.0 - 0.5) * 3.0)).collect();
     let qb = g.upload(&qkv);
@@ -165,11 +167,58 @@ fn krea2_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
+/// Compare every stage with the diffusers reference written by ref_qwen21.py.
+fn qwen_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
+    use buer_image::qwen_image::*;
+    let dir = std::path::Path::new(dir);
+    let root = find_snapshot().ok_or_else(|| anyhow::anyhow!("Qwen-Image 2.1 is not in the Hugging Face cache"))?;
+    let mut k = QwenImage::new(&root)?;
+    k.int8 = std::env::var_os("INT8").is_some();
+    let steps: usize = std::env::var("STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let t = std::time::Instant::now();
+    let (enc, lt) = k.encode_text(prompt)?;
+    println!("text encoded ({lt} tokens) in {:.1}s incl. load", t.elapsed().as_secs_f64());
+    let (ids, drop) = k.ids(prompt)?;
+    println!("ids {} drop {drop}: {:?}", ids.len(), &ids[drop..]);
+    let ev: Vec<f32> = enc.slice::<u16>()[..lt * 4096].iter().map(|&b| buer_image::rt::bf16_to_f32(b)).collect();
+    compare("enc", &ev, &read_f32(&dir.join("enc.f32"))?);
+    buer_image::krea2::dump("enc", &ev);
+    k.te = None;
+    let enc = if std::env::var_os("REF_ENC").is_some() {
+        let r: Vec<u16> = read_f32(&dir.join("enc.f32"))?.iter().map(|&x| buer_image::rt::f32_to_bf16(x)).collect();
+        k.ops.gpu.upload(&r)
+    } else {
+        enc
+    };
+    let t = std::time::Instant::now();
+    k.load_transformer(&mut |_, _| {})?;
+    println!("transformer loaded in {:.1}s", t.elapsed().as_secs_f64());
+    let t = std::time::Instant::now();
+    let pre = k.prefix(&enc, lt)?;
+    println!("prefix in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    let g = buer_image::krea2::Gen { prompt: prompt.into(), width: w, height: h, steps, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?) };
+    let v0 = read_f32(&dir.join("v0.f32"))?;
+    let (x, ms) = k.denoise(&g, &pre, &mut |s, _, _, v| if s == 0 { compare("v0", v, &v0) })?;
+    compare("latentsN", &x, &read_f32(&dir.join("latentsN.f32"))?);
+    k.tr = None;
+    let dec = buer_image::vae::Decoder::load(&k.ops, &root.join("vae"))?;
+    let (gh, gw) = (h / 16, w / 16);
+    let t = std::time::Instant::now();
+    let img = dec.decode(&k.ops, &unpack(&read_f32(&dir.join("latentsN.f32"))?, gh, gw), gh, gw)?;
+    println!("decoded in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    compare("decoded", &img, &read_f32(&dir.join("decoded.f32"))?);
+    buer_image::vae::save(&dir.join("ours_vae_of_ref.png"), &img, h, w, dec.out_channels())?;
+    let img = dec.decode(&k.ops, &unpack(&x, gh, gw), gh, gw)?;
+    buer_image::vae::save(&dir.join("ours.png"), &img, h, w, dec.out_channels())?;
+    println!("step ms {:?}", ms.iter().map(|m| m.round()).collect::<Vec<_>>());
+    Ok(())
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
-fn parse_gen(args: &[String]) -> Result<buer_image::krea2::Gen> {
+fn parse_gen(args: &[String], default_steps: usize) -> Result<buer_image::krea2::Gen> {
     let prompt = arg(args, "--prompt").ok_or_else(|| anyhow::anyhow!("--prompt is required"))?;
     let (w, h) = match arg(args, "--size") {
         Some(s) => {
@@ -178,7 +227,7 @@ fn parse_gen(args: &[String]) -> Result<buer_image::krea2::Gen> {
         }
         None => (1024, 1024),
     };
-    let steps = arg(args, "--steps").map(|s| s.parse()).transpose()?.unwrap_or(8);
+    let steps = arg(args, "--steps").map(|s| s.parse()).transpose()?.unwrap_or(default_steps);
     let seed = arg(args, "--seed").map(|s| s.parse()).transpose()?.unwrap_or_else(random_seed);
     Ok(buer_image::krea2::Gen { prompt, width: w, height: h, steps, seed, latents: None })
 }
@@ -196,7 +245,7 @@ fn model_root(args: &[String]) -> Result<std::path::PathBuf> {
 
 /// buer-image krea2 --prompt TEXT [--size WxH] [--steps 8] [--seed N] [--out PATH]
 fn krea2_generate(args: &[String]) -> Result<()> {
-    let g = parse_gen(args)?;
+    let g = parse_gen(args, 8)?;
     let out = std::path::PathBuf::from(arg(args, "--out").unwrap_or_else(|| "krea2.png".into()));
     let t = std::time::Instant::now();
     let mut k = buer_image::krea2::Krea2::new(&model_root(args)?)?;
@@ -209,10 +258,141 @@ fn krea2_generate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// buer-image qwen-image --prompt TEXT [--size WxH] [--steps 40] [--seed N] [--out PATH] [--int8]
+fn qwen_generate(args: &[String]) -> Result<()> {
+    let g = parse_gen(args, buer_image::qwen_image::DEFAULT_STEPS)?;
+    let out = std::path::PathBuf::from(arg(args, "--out").unwrap_or_else(|| "qwen-image.png".into()));
+    let root = match arg(args, "--model-dir") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => buer_image::qwen_image::find_snapshot().ok_or_else(|| anyhow::anyhow!("Qwen-Image 2.1 is not in the Hugging Face cache (hf download Qwen/Qwen-Image-2.1)"))?,
+    };
+    let t = std::time::Instant::now();
+    let mut k = buer_image::qwen_image::QwenImage::new(&root)?;
+    k.low_memory = !args.iter().any(|a| a == "--keep");
+    k.int8 = args.iter().any(|a| a == "--int8");
+    eprintln!("{} · {}x{} · {} steps · seed {}", k.ops.gpu.name(), g.width, g.height, g.steps, g.seed);
+    let r = k.generate(&g, &out, &mut |s, n| eprint!("\rstep {}/{n}", s + 1))?;
+    eprintln!("\rload {:.1}s · text {:.2}s · denoise {:.1}s ({:.0} ms/step) · decode {:.2}s · total {:.1}s", r.load, r.text, r.denoise, r.steps_ms.iter().skip(1).sum::<f64>() / (r.steps_ms.len().max(2) - 1) as f64, r.decode, t.elapsed().as_secs_f64());
+    println!("{}", out.display());
+    Ok(())
+}
+
+/// buer-image bench-qwen [SIZE] [STEPS] [TEXT_TOKENS]: Qwen-Image 2.1 DiT timing with random
+/// weights of the real shapes (INT8=1 for W8A8).
+fn bench_qwen(args: &[String]) -> Result<()> {
+    use buer_image::qwen_image::*;
+    let size: usize = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(1024);
+    let steps: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(3);
+    let lt: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(64);
+    let mut k = QwenImage::new(std::path::Path::new("/nonexistent"))?;
+    let int8 = std::env::var_os("INT8").is_some();
+    let t = std::time::Instant::now();
+    k.tr = Some(Transformer::synthetic(&k.ops, int8)?);
+    println!("synthetic DiT ({}) built in {:.1}s", if int8 { "int8" } else { "bf16" }, t.elapsed().as_secs_f64());
+    let enc: Vec<u16> = (0..lt * 4096).map(|i| buer_image::rt::f32_to_bf16(((i * 7919) % 1000) as f32 / 1000.0 - 0.5)).collect();
+    let enc = k.ops.gpu.upload(&enc);
+    let t = std::time::Instant::now();
+    let pre = k.prefix(&enc, lt)?;
+    println!("prefix ({lt} tokens): {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    let g = buer_image::krea2::Gen { prompt: String::new(), width: size, height: size, steps, seed: 1, latents: None };
+    let (_, ms) = k.denoise(&g, &pre, &mut |_, _, _, _| {})?;
+    let n = (size / 16) * (size / 16);
+    let flops = 32.0 * (2.0 * n as f64 * (3.0 * 4096.0 * 4096.0 + 4096.0 * 4096.0 + 3.0 * 4096.0 * 12288.0) + 4.0 * n as f64 * (n + lt) as f64 * 4096.0);
+    for m in &ms {
+        println!("step {m:.0} ms  ({:.1} TFLOPS effective)", flops / m / 1e9);
+    }
+    Ok(())
+}
+
+/// Per-op timing of one Qwen-Image 2.1 block at 1024² (int8 linears).
+fn prof_qwen() -> Result<()> {
+    use buer_image::ops::{Act, Batch, Ops, M};
+    use buer_image::rt::Arg;
+    let ops = Ops::new()?;
+    let g = &ops.gpu;
+    let (n, lt, d, ff) = (4096usize, 64usize, 4096usize, 12288usize);
+    let big = |b: usize| g.buffer(b);
+    let x = big(n * d * 4);
+    let nb = big(n * d * 2);
+    let qkv = big((n + lt) * 3 * d * 2);
+    let a = big(n * d * 2);
+    let gu = big(n * 2 * ff * 2);
+    let sm = big(n * ff * 2);
+    let xq = big(n * ff);
+    let sx = big(n * 4);
+    let w = big(2 * ff * d);
+    let ws = big(2 * ff * 4);
+    let sc = g.upload(&vec![0.1f32; 4 * d]);
+    let cs = g.upload(&vec![1f32; n * 64]);
+    let nq = g.upload(&vec![1f32; 128]);
+    let time = |name: &str, flops: f64, f: &dyn Fn()| {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            g.begin();
+            let t = std::time::Instant::now();
+            for _ in 0..4 {
+                f();
+            }
+            g.finish().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() / 4.0);
+        }
+        println!("{name:22} {:7.2} ms  {}", best * 1e3, if flops > 0.0 { format!("{:.1} T/s", flops / best / 1e12) } else { String::new() });
+        best
+    };
+    let mut tot = 0.0;
+    let q8 = |m: usize, nn: usize, k: usize, xin: &buer_image::rt::Buf, y: M| {
+        ops.quant_rows(M::bf16(xin, k), M::i8(&xq, k), Arg(&sx, 0), m, k);
+        ops.gemm_q8(M::i8(&xq, k), Arg(&sx, 0), M::i8(&w, k), Arg(&ws, 0), y, m, nn, k);
+    };
+    tot += time("layernorm", 0.0, &|| ops.layernorm(M::f32(&x, d), M::bf16(&nb, d), n, d, 1e-6, Some(Arg(&sc, 0))));
+    tot += time("quant_rows k=4096", 0.0, &|| ops.quant_rows(M::bf16(&nb, d), M::i8(&xq, d), Arg(&sx, 0), n, d));
+    tot += time("gemm_q8 qkv", 2.0 * (n * 3 * d * d) as f64, &|| ops.gemm_q8(M::i8(&xq, d), Arg(&sx, 0), M::i8(&w, d), Arg(&ws, 0), M::bf16(&qkv, 3 * d).row(lt), n, 3 * d, d));
+    tot += time("qk_norm_rope", 0.0, &|| ops.qk_norm_rope(M::bf16(&qkv, 3 * d).row(lt), &nq, &nq, Some((&cs, &cs)), n, 32, 32, 1e-6, false, true));
+    tot += time("copy kv prefix", 0.0, &|| ops.copy(M::bf16(&a, 2 * d), M::bf16(&qkv, 3 * d).col(d), lt, 2 * d));
+    let q = M::bf16(&qkv, 3 * d);
+    tot += time("attention", 4.0 * (n * (n + lt) * d) as f64, &|| ops.attn(q.row(lt), q.col(d), q.col(2 * d), M::bf16(&a, d), None, n, n + lt, 32, 32, Batch::default()));
+    tot += time("out (quant+gemm)", 2.0 * (n * d * d) as f64, &|| q8(n, d, d, &a, M::bf16(&nb, d)));
+    tot += time("residual", 0.0, &|| ops.residual(M::f32(&x, d), M::bf16(&nb, d), Some(Arg(&sc, 0)), n, d));
+    tot += time("layernorm", 0.0, &|| ops.layernorm(M::f32(&x, d), M::bf16(&nb, d), n, d, 1e-6, Some(Arg(&sc, 0))));
+    tot += time("gu (quant+gemm)", 2.0 * (n * 2 * ff * d) as f64, &|| q8(n, 2 * ff, d, &nb, M::bf16(&gu, 2 * ff)));
+    tot += time("silu_mul", 0.0, &|| ops.silu_mul(M::bf16(&gu, 2 * ff), M::bf16(&sm, ff), n, ff));
+    tot += time("quant_rows k=12288", 0.0, &|| ops.quant_rows(M::bf16(&sm, ff), M::i8(&xq, ff), Arg(&sx, 0), n, ff));
+    tot += time("gemm_q8 down", 2.0 * (n * d * ff) as f64, &|| ops.gemm_q8(M::i8(&xq, ff), Arg(&sx, 0), M::i8(&w, ff), Arg(&ws, 0), M::bf16(&nb, d), n, d, ff));
+    tot += time("residual", 0.0, &|| ops.residual(M::f32(&x, d), M::bf16(&nb, d), Some(Arg(&sc, 0)), n, d));
+    let _ = Act::None;
+    println!("block total {:.1} ms → ×32 = {:.0} ms/step", tot * 1e3, tot * 32e3);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("bench-gemm") | None => bench_gemm(),
         Some("bench-attn") => bench_attn(),
+        Some("prof-qwen") => prof_qwen(),
+        Some("vae-check") => {
+            // vae-check <model root> <dir with z.f32 and decoded.f32> <gh> <gw>
+            let a: Vec<String> = std::env::args().collect();
+            let ops = buer_image::ops::Ops::new()?;
+            let dec = buer_image::vae::Decoder::load(&ops, &std::path::Path::new(&a[2]).join("vae"))?;
+            let dir = std::path::Path::new(&a[3]);
+            let (gh, gw): (usize, usize) = (a[4].parse()?, a[5].parse()?);
+            let z = read_f32(&dir.join("z.f32"))?;
+            let img = dec.decode(&ops, &z, gh, gw)?;
+            let t = std::time::Instant::now();
+            let img2 = dec.decode(&ops, &z, gh, gw)?;
+            println!("decode {}x{} → {}x{} ×{} ch: {:.0} ms", gh, gw, gh * dec.scale(), gw * dec.scale(), dec.out_channels(), t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(img, img2);
+            let want = read_f32(&dir.join("decoded.f32"))?;
+            compare("decoded", &img, &want);
+            let px = img.len() / dec.out_channels();
+            for c in 0..dec.out_channels() {
+                compare(&format!("channel {c}"), &img[c * px..(c + 1) * px], &want[c * px..(c + 1) * px]);
+            }
+            let s = dec.scale();
+            buer_image::vae::save(&dir.join("ours.png"), &img, gh * s, gw * s, dec.out_channels())?;
+            Ok(())
+        }
+        Some("bench-qwen") => bench_qwen(&std::env::args().collect::<Vec<_>>()),
         Some("bench-read") => {
             use rayon::prelude::*;
             use std::os::unix::fs::FileExt;
@@ -260,6 +440,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("krea2") => krea2_generate(&std::env::args().collect::<Vec<_>>()),
+        Some("qwen-image") => qwen_generate(&std::env::args().collect::<Vec<_>>()),
+        Some("qwen-image-check") => {
+            let a: Vec<String> = std::env::args().collect();
+            qwen_check(&a[2], &a[3], a[4].parse()?, a[5].parse()?)
+        }
         Some("serve") => buer_image::serve::run(&std::env::args().collect::<Vec<_>>()[2..]),
         Some("krea2-check") => {
             let a: Vec<String> = std::env::args().collect();

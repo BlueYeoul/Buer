@@ -17,7 +17,7 @@ The main model is a local OpenAI-compatible server (Qwen at `http://127.0.0.1:23
 | `crates/buer-kernels` | C, C++, Rust | NEON packed SGEMM, depthwise conv, layernorm, softmax, unary math |
 | `crates/buer-onnx` | Rust | Protobuf reader and an ONNX interpreter (about 45 ops, constant folding, pre-packed weights) |
 | `crates/buer-voice` | Rust | Supertonic-3 TTS and Whisper STT built on the two crates above; WAV I/O and resampling |
-| `crates/buer-image` | Rust, Metal, Obj-C++ | `buer-image`: Krea 2 image generation on the Apple GPU's matrix units (Metal 4 tensor ops) |
+| `crates/buer-image` | Rust, Metal, Obj-C++ | `buer-image`: Krea 2 and Qwen-Image 2.1 image generation on the Apple GPU's matrix units (Metal 4 tensor ops) |
 | `crates/buer-models` | Rust | Model scheduler (modeld): memory budget, leases, eviction, process and daemon backends, image jobs |
 | `crates/buer-agent` | Rust | LLM client, agent loop, subagents, compaction, cron, journal, tools |
 | `crates/buer-cli` | Rust | The `buer` command |
@@ -201,8 +201,8 @@ Model types in `~/.buer/models.json`:
 | `external` | no: counted, never stopped | `qwen` (an older fastqwen, started by hand) |
 | `command` | runs once per job | `mflux-generate-qwen …` |
 
-`krea2` runs Buer's own engine (below) and is enabled when its weights are downloaded. To
-add another image model, take the `qwen-image` template (command) or copy `krea2` (server),
+`krea2` and `qwen-image` run Buer's own engine (below) and are enabled when their weights
+are downloaded. To add another image model, use a `command` backend or copy `krea2` (server),
 fill in the command or the server, then run `buer models enable NAME`. The agent then gets
 a `generate_image` tool.
 
@@ -222,12 +222,17 @@ Unloading the voice engines took modeld from 6.1 GB to 0.4 GB.
 
 ## Image engine (`buer-image`)
 
-Krea 2 Turbo (a 12B single-stream DiT) runs natively on the GPU: no Python, no MLX.
+Krea 2 Turbo (a 12B single-stream DiT) and Qwen-Image 2.1 (a 20B DiT) run natively on the
+GPU: no Python, no MLX.
 
 ```bash
 hf download krea/Krea-2-Turbo                 # 33 GB
+hf download Qwen/Qwen-Image-2.1               # 33 GB
 buer models image "a cat under a red umbrella in a Seoul alley at night" --model krea2
-buer-image krea2 --prompt "…" --size 1024x1024 --seed 42 --out cat.png   # one-shot, no scheduler
+buer models image "a capybara reading a newspaper in a Seoul café" --model qwen-image
+buer-image krea2 --prompt "…" --size 1024x1024 --seed 42 --out cat.png        # one-shot
+buer-image qwen-image --prompt "…" --size 1024x1024 --int8 --out capy.png     # 40 steps
+buer-image serve --model krea2|qwen-image --port N [--int8]                   # what modeld runs
 ```
 
 - **Kernels** (`crates/buer-image/src/kernels`, built into a metallib at compile time):
@@ -264,6 +269,39 @@ buer-image krea2 --prompt "…" --size 1024x1024 --seed 42 --out cat.png   # one
   - Loading reads about 33 GB of weights: 27 s here, from an external drive with part of
     it in the page cache. modeld starts the engine on demand and stops it when idle or when
     memory is needed.
+
+### Qwen-Image 2.1
+
+- **Model:**
+  - Qwen3-VL-8B text encoder (last hidden state, system prompt dropped), residual stream
+    rounded to bf16 like the reference: this is what keeps the huge first-token
+    activations aligned (cos 0.998 → 0.9994).
+  - 32 DiT blocks with one shared modulation, scale-only LayerNorms, tanh gates and 3-axis
+    interleaved RoPE.
+  - **Text keys and values are computed once per prompt.** Text tokens are modulated at
+    t = 0 and attend causally to themselves only, so they never change during denoising.
+    Each step runs only the image tokens, attending to the cached text K/V plus their own.
+  - Flow-matching Euler, 40 steps, the 2.1 shift schedule with a 0.02 terminal sigma.
+  - The Wan 2.2 VAE decoder (z 64, residual up-blocks with duplicate-upsample shortcuts,
+    RGBA output; alpha is dropped when opaque).
+- **Fused kernels:** residual + gate + LayerNorm + modulation + int8 quantization of the
+  next GEMM's input in one pass per row; SwiGLU + int8 quantization likewise.
+- **int8 GEMM epilogue:** the scaled result is written through a cooperative tensor store
+  instead of scattered element writes: 58–62 TOPS (from about 45).
+- **Attention** sits at about 17 TFLOPS for 32 heads × 4,160 keys. Larger tiles, 8
+  simdgroups and a barrier-free variant were tried: the two short matmuls per key block are
+  the limit.
+- **Checked against diffusers** (512², 8 steps, same latents):
+  - text features: cos 0.99935
+  - first velocity: cos 0.99991 (int8: 0.9983)
+  - final latents: cos 0.99981 (int8: 0.9976)
+  - VAE: 0.999997 on the reference latents; on random latents our bf16 decode is closer
+    to an fp32 decode than diffusers' bf16 one.
+- **Speed at 1024×1024, 40 steps, `--int8`:** 1.7 s per step, about 70 s per image (text
+  0.2 s, VAE 3.4 s). bf16: 2.5 s per step.
+- **Memory:** 36 GB resident in `serve` (text encoder 14, DiT 21, VAE 0.6), 45 GB peak
+  during a 1024² image. Command buffers are created inside autorelease pools, so the
+  server does not grow across requests.
 
 ## Performance (Apple M5 Pro)
 

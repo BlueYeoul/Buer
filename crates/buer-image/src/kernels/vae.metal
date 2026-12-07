@@ -160,3 +160,16 @@ kernel void transpose_bf16(device const bfloat* X [[buffer(0)]], device bfloat* 
     if (c < a.C && r < a.R) Y[(ulong)c * a.ldy + r] = t[lt.x][k];
   }
 }
+
+// Wan 2.2 / Qwen-Image 2.1 "DupUp" shortcut for the first frame: repeat input channels, then
+// fold (t, sy, sx) groups into space, keeping temporal slot ft-1. Output interior only.
+struct DupArgs { uint H, W, Cin, Cout, gin, gout, ft, rep; };
+kernel void dupup(device const bfloat* X [[buffer(0)]], device bfloat* Y [[buffer(1)]], constant DupArgs& a [[buffer(2)]],
+                  uint3 gid [[thread_position_in_grid]]) {
+  uint oc = gid.x, ox = gid.y, oy = gid.z;   // interior output coordinates
+  if (oc >= a.Cout || ox >= 2 * a.W || oy >= 2 * a.H) return;
+  uint sy = oy & 1, sx = ox & 1;
+  uint src = (((oc * a.ft + a.ft - 1) * 2 + sy) * 2 + sx) / a.rep;
+  uint Wo = 2 * a.W + 2;
+  Y[(ulong)(a.gout + (oy + 1) * Wo + ox + 1) * a.Cout + oc] = X[(ulong)(a.gin + (oy / 2 + 1) * (a.W + 2) + ox / 2 + 1) * a.Cin + src];
+}

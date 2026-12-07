@@ -30,6 +30,11 @@ P("p_f16_relax", half, float, true, 64, 128, 4)
 P("p_f16_out16", half, half, true, 64, 128, 4)
 P("p_i8", int8_t, int32_t, false, 64, 128, 4)
 P("p_i8_128", int8_t, int32_t, false, 128, 128, 8)
+P("p_i8_128x64", int8_t, int32_t, false, 128, 64, 4)
+P("p_i8_64x256", int8_t, int32_t, false, 64, 256, 8)
+P("p_i8_128x128_4", int8_t, int32_t, false, 128, 128, 4)
+P("p_i8_64x128_2", int8_t, int32_t, false, 64, 128, 2)
+P("p_i8_32x128_2", int8_t, int32_t, false, 32, 128, 2)
 
 template <typename TA, typename TB, typename TO, int BM, int BN, int SG>
 kernel void gprobe2(device const TA* X [[buffer(0)]], device const TB* W [[buffer(1)]], device TO* Y [[buffer(2)]],

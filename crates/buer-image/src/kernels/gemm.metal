@@ -56,13 +56,18 @@ kernel void gemm_q8(device const int8_t* X [[buffer(0)]], device const int8_t* W
   auto sW = tW.slice(0, t.x * GBN);
   auto c = op.template get_destination_cooperative_tensor<decltype(sX), decltype(sW), int32_t>();
   op.run(sX, sW, c);
+  // Scale in registers into a cooperative tensor of the output type, then one cooperative
+  // store (bounds-checked by the tensor's extents): much faster than scattered element writes.
+  tensor<device TO, dextents<int, 2>, tensor_inline> tY(Y, dextents<int, 2>(a.N, a.M), array<int, 2>({1, (int)a.ldy}));
+  auto o = op.template get_destination_cooperative_tensor<decltype(sX), decltype(sW), TO>();
 #pragma unroll
   for (uint16_t i = 0; i < c.get_capacity(); ++i) {
     if (!c.is_valid_element(i)) continue;
     auto idx = c.get_multidimensional_index(i);
-    uint r = t.y * GBM + idx[1], n = t.x * GBN + idx[0];
-    if (r < a.M && n < a.N) Y[(ulong)r * a.ldy + n] = TO(float(c[i]) * sx[r] * sw[n]);
+    uint r = min(t.y * GBM + idx[1], a.M - 1), n = min(t.x * GBN + idx[0], a.N - 1);
+    o[i] = TO(float(c[i]) * sx[r] * sw[n]);
   }
+  o.store(tY.slice(t.x * GBN, t.y * GBM));
 }
 template [[host_name("gemm_q8_f32")]] kernel void gemm_q8<float>(device const int8_t*, device const int8_t*, device float*, device const float*, device const float*, constant GemmQArgs&, uint2, uint2);
 template [[host_name("gemm_q8_bf16")]] kernel void gemm_q8<bfloat>(device const int8_t*, device const int8_t*, device bfloat*, device const float*, device const float*, constant GemmQArgs&, uint2, uint2);

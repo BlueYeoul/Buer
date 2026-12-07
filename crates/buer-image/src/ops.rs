@@ -84,6 +84,7 @@ struct NormArgs {
     eps: f32,
     wplus: u32,
     modulate: u32,
+    layer: u32,
 }
 
 #[repr(C)]
@@ -157,6 +158,27 @@ pub struct Batch {
     pub o: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FuseArgs {
+    d: u32,
+    ldx: u32,
+    ldy: u32,
+    ldo: u32,
+    eps: f32,
+    res: u32,
+    q8: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SQArgs {
+    d: u32,
+    ldx: u32,
+    ldo: u32,
+    q8: u32,
+}
+
 pub struct Ops {
     pub gpu: Gpu,
 }
@@ -228,7 +250,7 @@ impl Ops {
     pub fn rmsnorm(&self, x: M, w: &Buf, y: M, rows: usize, d: usize, eps: f32, wplus: bool, modulate: Option<(Arg, Arg)>) {
         let name = if x.esize == 4 { "rmsnorm_f32" } else { "rmsnorm_bf16" };
         let p = self.gpu.pipe(name).unwrap();
-        let a = NormArgs { d: d as u32, ldx: x.ld as u32, ldy: y.ld as u32, eps, wplus: wplus as u32, modulate: modulate.is_some() as u32 };
+        let a = NormArgs { d: d as u32, ldx: x.ld as u32, ldy: y.ld as u32, eps, wplus: wplus as u32, modulate: modulate.is_some() as u32, layer: 0 };
         let (s, sh) = modulate.unwrap_or((Arg(w, 0), Arg(w, 0)));
         let tg = 1024.min(d.div_ceil(32) * 32) as u32;
         self.gpu.dispatch(p, &[x.arg(), Arg(w, 0), y.arg(), s, sh], bytes_of(&a), 5, [rows as u32, 1, 1], [tg, 1, 1], 0);
@@ -237,6 +259,35 @@ impl Ops {
     /// In place on token-major q|k columns of `qkv`: per-head RMSNorm (`nq` heads with wq, then
     /// `nk` heads with wk), then rotary with per-token cos/sin tables [l, 64] when given.
     #[allow(clippy::too_many_arguments)]
+    /// y (bf16) = LayerNorm(x) without affine, optionally * (1 + scale) (f32 vector of d).
+    pub fn layernorm(&self, x: M, y: M, rows: usize, d: usize, eps: f32, scale: Option<Arg>) {
+        let name = if x.esize == 4 { "rmsnorm_f32" } else { "rmsnorm_bf16" };
+        let p = self.gpu.pipe(name).unwrap();
+        let a = NormArgs { d: d as u32, ldx: x.ld as u32, ldy: y.ld as u32, eps, wplus: 0, modulate: if scale.is_some() { 2 } else { 0 }, layer: 1 };
+        let s = scale.unwrap_or(x.arg());
+        let tg = 1024.min(d.div_ceil(32) * 32) as u32;
+        self.gpu.dispatch(p, &[x.arg(), x.arg(), y.arg(), s, s], bytes_of(&a), 5, [rows as u32, 1, 1], [tg, 1, 1], 0);
+    }
+    /// Fused: x (f32) [+= gate · y (bf16)], then out = LayerNorm(x) · (1 + scale) as bf16, or
+    /// as int8 with per-row scales in `sx` when `out` is an int8 view. Rows of up to 8192.
+    #[allow(clippy::too_many_arguments)]
+    pub fn res_ln(&self, x: M, res: Option<(M, Arg)>, scale: Arg, out: M, sx: Option<Arg>, rows: usize, d: usize, eps: f32) {
+        assert!(d <= 8 * 1024 && x.esize == 4);
+        let q8 = out.esize == 1;
+        let p = self.gpu.pipe("res_ln").unwrap();
+        let (y, g) = res.unwrap_or((M { esize: 2, ..x }, scale));
+        let a = FuseArgs { d: d as u32, ldx: x.ld as u32, ldy: y.ld as u32, ldo: out.ld as u32, eps, res: res.is_some() as u32, q8: q8 as u32 };
+        let s = sx.unwrap_or(scale);
+        self.gpu.dispatch(p, &[x.arg(), y.arg(), g, scale, out.arg(), out.arg(), s], bytes_of(&a), 7, [rows as u32, 1, 1], [1024.min(d.div_ceil(32) * 32) as u32, 1, 1], 0);
+    }
+    /// Fused: out = silu(g) · u over [g | u] rows, bf16 or int8 (+ per-row scales). Rows of up to 16384.
+    pub fn silu_mul_q(&self, gu: M, out: M, sx: Option<Arg>, rows: usize, d: usize) {
+        assert!(d <= 16 * 1024);
+        let p = self.gpu.pipe("silu_mul_q").unwrap();
+        let a = SQArgs { d: d as u32, ldx: gu.ld as u32, ldo: out.ld as u32, q8: (out.esize == 1) as u32 };
+        let s = sx.unwrap_or(gu.arg());
+        self.gpu.dispatch(p, &[gu.arg(), out.arg(), out.arg(), s], bytes_of(&a), 4, [rows as u32, 1, 1], [1024, 1, 1], 0);
+    }
     pub fn qk_norm_rope(&self, qkv: M, wq: &Buf, wk: &Buf, rope: Option<(&Buf, &Buf)>, l: usize, nq: usize, nk: usize, eps: f32, wplus: bool, interleaved: bool) {
         let p = self.gpu.pipe("qk_norm_rope").unwrap();
         let a = QKArgs { l: l as u32, ld: qkv.ld as u32, nq: nq as u32, nk: nk as u32, eps, wplus: wplus as u32, rope: rope.is_some() as u32, interleaved: interleaved as u32 };

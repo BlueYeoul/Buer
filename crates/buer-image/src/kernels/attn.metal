@@ -4,6 +4,11 @@
 // online softmax in threadgroup memory (2 threads per row), O += P V on the matrix units with
 // O kept in registers (a cooperative tensor) and rescaled per row.
 // Optional fused output gate: O *= sigmoid(G) (Krea 2's attention gate).
+//
+// Measured on M5 Pro (32 heads x 4160 keys, no GQA): ~17 TFLOPS with 32x128 tiles. Larger query
+// tiles, longer key blocks, 8 simdgroups, a barrier-free per-simdgroup variant with register
+// softmax (reduce_rows), and even a matmul-only probe with no softmax at all all land at or
+// below that: the two short MPP matmuls per key block are the limit, not the softmax.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
