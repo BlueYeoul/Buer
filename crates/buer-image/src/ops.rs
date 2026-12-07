@@ -20,6 +20,9 @@ impl<'a> M<'a> {
     pub fn f32(buf: &'a Buf, ld: usize) -> Self {
         M { buf, off: 0, ld, esize: 4 }
     }
+    pub fn i8(buf: &'a Buf, ld: usize) -> Self {
+        M { buf, off: 0, ld, esize: 1 }
+    }
     /// Columns `c..` of this view (same rows, same stride).
     pub fn col(self, c: usize) -> Self {
         M { off: self.off + c, ..self }
@@ -42,6 +45,14 @@ struct GemmArgs {
     ldx: u32,
     ldw: u32,
     ldy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuantArgs {
+    k: u32,
+    ldx: u32,
+    ldq: u32,
 }
 
 #[repr(C)]
@@ -156,7 +167,7 @@ impl Ops {
         // Build every pipeline up front so the first step pays nothing.
         for p in [
             "gemm_f32", "gemm_bf16", "attn_32_128_4", "rmsnorm_f32", "rmsnorm_bf16", "qk_norm_rope", "silu_mul", "gated_residual_bf16", "gated_residual_f32", "bias_act_bf16", "bias_act_f32", "copy_f32_bf16", "copy_bf16_f32",
-            "copy_bf16_bf16", "copy_f32_f32",
+            "copy_bf16_bf16", "copy_f32_f32", "gemm_q8_f32", "gemm_q8_bf16", "quant_rows",
         ] {
             gpu.pipe(p)?;
         }
@@ -169,6 +180,21 @@ impl Ops {
         let p = self.gpu.pipe(name).unwrap();
         let a = GemmArgs { m: m as u32, n: n as u32, k: k as u32, ldx: x.ld as u32, ldw: w.ld as u32, ldy: y.ld as u32 };
         self.gpu.dispatch(p, &[x.arg(), w.arg(), y.arg()], bytes_of(&a), 3, [(n as u32).div_ceil(128), (m as u32).div_ceil(64), 1], [128, 1, 1], 0);
+    }
+
+    /// y[m, n] = (xq · wqᵀ) · sx[row] · sw[col] on the int8 matrix rate. y f32 or bf16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q8(&self, xq: M, sx: Arg, wq: M, sw: Arg, y: M, m: usize, n: usize, k: usize) {
+        let p = self.gpu.pipe(if y.esize == 4 { "gemm_q8_f32" } else { "gemm_q8_bf16" }).unwrap();
+        let a = GemmArgs { m: m as u32, n: n as u32, k: k as u32, ldx: xq.ld as u32, ldw: wq.ld as u32, ldy: y.ld as u32 };
+        self.gpu.dispatch(p, &[xq.arg(), wq.arg(), y.arg(), sx, sw], bytes_of(&a), 5, [(n as u32).div_ceil(128), (m as u32).div_ceil(64), 1], [128, 1, 1], 0);
+    }
+
+    /// Each of `rows` rows of x (bf16, k wide) → int8 q with a per-row scale s (f32).
+    pub fn quant_rows(&self, x: M, q: M, s: Arg, rows: usize, k: usize) {
+        let p = self.gpu.pipe("quant_rows").unwrap();
+        let a = QuantArgs { k: k as u32, ldx: x.ld as u32, ldq: q.ld as u32 };
+        self.gpu.dispatch(p, &[x.arg(), q.arg(), s], bytes_of(&a), 3, [rows as u32, 1, 1], [256, 1, 1], 0);
     }
 
     /// Softmax attention, head dim 128. q/o have `h` heads, k/v `hkv`; with `gate`, o *= sigmoid(gate).

@@ -252,6 +252,13 @@ buer-image krea2 --prompt "…" --size 1024x1024 --seed 42 --out cat.png   # one
   - The images match visually.
 - **Speed at 1024×1024** (4,096 image tokens):
   - 4.1 s per step, so 8 steps take about 34 s.
+  - With `--int8` (on `krea2` or `serve`): 2.8 s per step.
+    - The DiT's linear layers run int8 × int8 at the int8 matrix rate: 61 TOPS against
+      32 TFLOPS for bf16. Weights are quantized per output channel at load, activations
+      per token.
+    - The DiT takes 12 GB instead of 25 GB.
+    - First-step velocity against diffusers: cos 0.9993 (0.99997 in bf16). The images keep
+      their composition and quality.
   - The text encoder takes 0.1 s and the VAE 0.5 s.
   - `buer-image serve` keeps everything resident, about 35 GB.
   - Loading reads about 33 GB of weights: 27 s here, from an external drive with part of

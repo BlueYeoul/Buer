@@ -60,16 +60,49 @@ pub fn vec_f32(ops: &Ops, st: &SafeTensors, name: &str) -> Result<Buf> {
     Ok(ops.gpu.upload(&st.f32(name)?))
 }
 
+/// A linear layer's weight: bf16, or int8 with one scale per output channel (run on the
+/// int8 matrix rate, twice bf16's, with activations quantized per token).
+pub enum Lin {
+    Bf16(Buf),
+    Q8 { q: Buf, s: Buf },
+}
+
+impl Lin {
+    fn new(ops: &Ops, w: Buf, rows: usize, k: usize, int8: bool) -> Result<Lin> {
+        if !int8 {
+            return Ok(Lin::Bf16(w));
+        }
+        let q = ops.gpu.buffer(rows * k);
+        let s = ops.gpu.buffer(rows * 4);
+        ops.gpu.begin();
+        ops.quant_rows(M::bf16(&w, k), M::i8(&q, k), Arg(&s, 0), rows, k);
+        ops.gpu.finish()?;
+        Ok(Lin::Q8 { q, s })
+    }
+}
+
+/// y[m, n] = x[m, k] · wᵀ through the weight's own path.
+#[allow(clippy::too_many_arguments)]
+fn linear(ops: &Ops, x: M, w: &Lin, y: M, m: usize, n: usize, k: usize, s: &Scratch) {
+    match w {
+        Lin::Bf16(b) => ops.gemm(x, M::bf16(b, k), y, m, n, k),
+        Lin::Q8 { q, s: ws } => {
+            ops.quant_rows(x, M::i8(&s.xq, k), Arg(&s.sx, 0), m, k);
+            ops.gemm_q8(M::i8(&s.xq, k), Arg(&s.sx, 0), M::i8(q, k), Arg(ws, 0), y, m, n, k);
+        }
+    }
+}
+
 /// One pre-norm attention + SwiGLU block (shared by the text fusion and the DiT).
 pub struct Block {
     pub d: usize,
     pub h: usize,
     pub hkv: usize,
     pub ff: usize,
-    qkvg: Buf, // [q | k | v | gate] rows
-    out: Buf,
-    gu: Buf, // [gate | up] rows
-    down: Buf,
+    qkvg: Lin, // [q | k | v | gate] rows
+    out: Lin,
+    gu: Lin, // [gate | up] rows
+    down: Lin,
     n1: Buf,
     n2: Buf,
     nq: Buf,
@@ -78,17 +111,19 @@ pub struct Block {
 }
 
 impl Block {
-    fn load(ops: &Ops, st: &SafeTensors, p: &str, d: usize, h: usize, hkv: usize, ff: usize) -> Result<Block> {
+    #[allow(clippy::too_many_arguments)]
+    fn load(ops: &Ops, st: &SafeTensors, p: &str, d: usize, h: usize, hkv: usize, ff: usize, int8: bool) -> Result<Block> {
         let s = |x: &str| format!("{p}.{x}");
+        let qc = (h + 2 * hkv) * 128 + d;
         Ok(Block {
             d,
             h,
             hkv,
             ff,
-            qkvg: stack_bf16(ops, st, &[s("attn.to_q.weight"), s("attn.to_k.weight"), s("attn.to_v.weight"), s("attn.to_gate.weight")])?,
-            out: stack_bf16(ops, st, &[s("attn.to_out.0.weight")])?,
-            gu: stack_bf16(ops, st, &[s("ff.gate.weight"), s("ff.up.weight")])?,
-            down: stack_bf16(ops, st, &[s("ff.down.weight")])?,
+            qkvg: Lin::new(ops, stack_bf16(ops, st, &[s("attn.to_q.weight"), s("attn.to_k.weight"), s("attn.to_v.weight"), s("attn.to_gate.weight")])?, qc, d, int8)?,
+            out: Lin::new(ops, stack_bf16(ops, st, &[s("attn.to_out.0.weight")])?, d, d, int8)?,
+            gu: Lin::new(ops, stack_bf16(ops, st, &[s("ff.gate.weight"), s("ff.up.weight")])?, 2 * ff, d, int8)?,
+            down: Lin::new(ops, stack_bf16(ops, st, &[s("ff.down.weight")])?, d, ff, int8)?,
             n1: vec_f32(ops, st, &s("norm1.weight"))?,
             n2: vec_f32(ops, st, &s("norm2.weight"))?,
             nq: vec_f32(ops, st, &s("attn.norm_q.weight"))?,
@@ -110,6 +145,8 @@ pub struct Scratch {
     y: Buf,
     gu: Buf,
     s: Buf,
+    xq: Buf, // int8 activations (int8 layers)
+    sx: Buf,
 }
 
 impl Scratch {
@@ -122,6 +159,8 @@ impl Scratch {
             y: g.buffer(rows * b.d * 2),
             gu: g.buffer(rows * 2 * b.ff * 2),
             s: g.buffer(rows * b.ff * 2),
+            xq: g.buffer(rows * b.ff.max(b.d)),
+            sx: g.buffer(rows * 4),
         }
     }
     fn fits(&self, rows: usize, b: &Block) -> bool {
@@ -138,18 +177,18 @@ pub fn run_block(ops: &Ops, b: &Block, x: &Buf, l: usize, mods: Option<(&Buf, us
     let qc = b.qkvg_cols();
     let m = |i: usize| mods.map(|(buf, off)| Arg(buf, (off + i * d) * 4));
     ops.rmsnorm(xm, &b.n1, M::bf16(&s.n, d), l, d, EPS, true, mods.map(|_| (m(0).unwrap(), m(1).unwrap())));
-    ops.gemm(M::bf16(&s.n, d), M::bf16(&b.qkvg, d), M::bf16(&s.qkvg, qc), l, qc, d);
+    linear(ops, M::bf16(&s.n, d), &b.qkvg, M::bf16(&s.qkvg, qc), l, qc, d, s);
     let q = M::bf16(&s.qkvg, qc);
     ops.qk_norm_rope(q, &b.nq, &b.nk, rope, l, h, hkv, EPS, true, true);
     // Batched: `batch.n` sequences of `batch.q` rows each (strides given in rows here).
     let (bt, seq) = if batch.n > 1 { (Batch { q: batch.q * qc, kv: batch.kv * qc, o: batch.o * d, ..batch }, batch.q) } else { (batch, l) };
     ops.attn(q, q.col(h * 128), q.col((h + hkv) * 128), M::bf16(&s.a, d), Some(q.col((h + 2 * hkv) * 128)), seq, seq, h, hkv, bt);
-    ops.gemm(M::bf16(&s.a, d), M::bf16(&b.out, d), M::bf16(&s.y, d), l, d, d);
+    linear(ops, M::bf16(&s.a, d), &b.out, M::bf16(&s.y, d), l, d, d, s);
     ops.residual(xm, M::bf16(&s.y, d), m(2), l, d);
     ops.rmsnorm(xm, &b.n2, M::bf16(&s.n, d), l, d, EPS, true, mods.map(|_| (m(3).unwrap(), m(4).unwrap())));
-    ops.gemm(M::bf16(&s.n, d), M::bf16(&b.gu, d), M::bf16(&s.gu, 2 * ff), l, 2 * ff, d);
+    linear(ops, M::bf16(&s.n, d), &b.gu, M::bf16(&s.gu, 2 * ff), l, 2 * ff, d, s);
     ops.silu_mul(M::bf16(&s.gu, 2 * ff), M::bf16(&s.s, ff), l, ff);
-    ops.gemm(M::bf16(&s.s, ff), M::bf16(&b.down, ff), M::bf16(&s.y, d), l, d, ff);
+    linear(ops, M::bf16(&s.s, ff), &b.down, M::bf16(&s.y, d), l, d, ff, s);
     ops.residual(xm, M::bf16(&s.y, d), m(5), l, d);
 }
 
@@ -303,19 +342,19 @@ pub struct Transformer {
 }
 
 impl Transformer {
-    pub fn load(ops: &Ops, root: &Path, progress: &mut dyn FnMut(usize, usize)) -> Result<Transformer> {
+    pub fn load(ops: &Ops, root: &Path, int8: bool, progress: &mut dyn FnMut(usize, usize)) -> Result<Transformer> {
         let st = SafeTensors::open_dir(&root.join("transformer"))?;
         let one = |n: &str| stack_bf16(ops, &st, &[n.to_string()]);
         let fl = |n: &str| st.f32(n);
         let mut blocks = vec![];
         for i in 0..LAYERS {
             progress(i, LAYERS);
-            blocks.push(Block::load(ops, &st, &format!("transformer_blocks.{i}"), D, H, HKV, FF)?);
+            blocks.push(Block::load(ops, &st, &format!("transformer_blocks.{i}"), D, H, HKV, FF, int8)?);
         }
         progress(LAYERS, LAYERS);
         Ok(Transformer {
-            fusion_lw: (0..2).map(|i| Block::load(ops, &st, &format!("text_fusion.layerwise_blocks.{i}"), TD, TH, TH, TFF)).collect::<Result<_>>()?,
-            fusion_ref: (0..2).map(|i| Block::load(ops, &st, &format!("text_fusion.refiner_blocks.{i}"), TD, TH, TH, TFF)).collect::<Result<_>>()?,
+            fusion_lw: (0..2).map(|i| Block::load(ops, &st, &format!("text_fusion.layerwise_blocks.{i}"), TD, TH, TH, TFF, false)).collect::<Result<_>>()?,
+            fusion_ref: (0..2).map(|i| Block::load(ops, &st, &format!("text_fusion.refiner_blocks.{i}"), TD, TH, TH, TFF, false)).collect::<Result<_>>()?,
             projector: fl("text_fusion.projector.weight")?,
             txt_norm: vec_f32(ops, &st, "txt_in.norm.weight")?,
             txt_l1: one("txt_in.linear_1.weight")?,
@@ -484,6 +523,8 @@ pub struct Krea2 {
     pub vae: Option<crate::vae::Decoder>,
     /// Drop each part after use (one-shot CLI); a server keeps everything resident.
     pub low_memory: bool,
+    /// Run the DiT's linear layers in int8 (W8A8): twice the matrix rate, half the memory.
+    pub int8: bool,
 }
 
 /// What one generation cost, in seconds.
@@ -523,7 +564,7 @@ pub fn find_snapshot() -> Option<PathBuf> {
 
 impl Krea2 {
     pub fn new(root: &Path) -> Result<Krea2> {
-        Ok(Krea2 { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false })
+        Ok(Krea2 { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false })
     }
 
     /// Load every part now (a server does this at start).
@@ -592,7 +633,7 @@ impl Krea2 {
 
     pub fn load_transformer(&mut self, progress: &mut dyn FnMut(usize, usize)) -> Result<()> {
         if self.tr.is_none() {
-            self.tr = Some(Transformer::load(&self.ops, &self.root, progress).context("load the transformer")?);
+            self.tr = Some(Transformer::load(&self.ops, &self.root, self.int8, progress).context("load the transformer")?);
         }
         Ok(())
     }

@@ -109,6 +109,7 @@ fn krea2_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
     let dir = std::path::Path::new(dir);
     let root = find_snapshot().ok_or_else(|| anyhow::anyhow!("Krea 2 Turbo is not in the Hugging Face cache"))?;
     let mut k = Krea2::new(&root)?;
+    k.int8 = std::env::var_os("INT8").is_some();
     println!("sigmas {:?}", sigmas(8, 1.15));
     let t = std::time::Instant::now();
     k.te = Some(TextEncoder::load(&k.ops, &root)?);
@@ -200,6 +201,7 @@ fn krea2_generate(args: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
     let mut k = buer_image::krea2::Krea2::new(&model_root(args)?)?;
     k.low_memory = !args.iter().any(|a| a == "--keep");
+    k.int8 = args.iter().any(|a| a == "--int8");
     eprintln!("{} · {}x{} · {} steps · seed {}", k.ops.gpu.name(), g.width, g.height, g.steps, g.seed);
     let r = k.generate(&g, &out, &mut |s, n| eprint!("\rstep {}/{n}", s + 1))?;
     eprintln!("\rload {:.1}s · text {:.2}s · denoise {:.1}s ({:.0} ms/step) · decode {:.2}s · total {:.1}s", r.load, r.text, r.denoise, r.steps_ms.iter().skip(1).sum::<f64>() / (r.steps_ms.len().max(2) - 1) as f64, r.decode, t.elapsed().as_secs_f64());

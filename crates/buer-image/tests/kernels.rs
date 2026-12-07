@@ -245,3 +245,55 @@ fn attention_causal() {
         close(&format!("attn causal l={l}"), &bf(ob.slice::<u16>()), &want, 2e-2);
     }
 }
+
+#[test]
+fn int8_gemm_matches_quantized_reference() {
+    let ops = Ops::new().unwrap();
+    let g = &ops.gpu;
+    let mut rng = Rng(9);
+    let (m, n, k) = (130usize, 300usize, 520usize);
+    let xs = rng.bf(m * k, 1.0);
+    let ws = rng.bf(n * k, 0.1);
+    let (xb, wb) = (g.upload(&xs), g.upload(&ws));
+    let (xq, wq) = (g.buffer(m * k), g.buffer(n * k));
+    let (sx, sw) = (g.buffer(m * 4), g.buffer(n * 4));
+    let y = g.buffer(m * n * 4);
+    g.begin();
+    ops.quant_rows(M::bf16(&xb, k), M::i8(&xq, k), Arg(&sx, 0), m, k);
+    ops.quant_rows(M::bf16(&wb, k), M::i8(&wq, k), Arg(&sw, 0), n, k);
+    ops.gemm_q8(M::i8(&xq, k), Arg(&sx, 0), M::i8(&wq, k), Arg(&sw, 0), M::f32(&y, n), m, n, k);
+    g.finish().unwrap();
+    // exact against the same quantization done on the CPU
+    let (x, w) = (bf(&xs), bf(&ws));
+    let q = |v: &[f32]| {
+        let s = v.iter().fold(0f32, |a, b| a.max(b.abs())) / 127.0;
+        (v.iter().map(|x| (x / s).round().clamp(-127.0, 127.0)).collect::<Vec<f32>>(), s)
+    };
+    let qx: Vec<_> = (0..m).map(|i| q(&x[i * k..(i + 1) * k])).collect();
+    let qw: Vec<_> = (0..n).map(|j| q(&w[j * k..(j + 1) * k])).collect();
+    let mut want = vec![];
+    let mut exact = vec![];
+    for i in 0..m {
+        for j in 0..n {
+            let acc: f64 = (0..k).map(|t| qx[i].0[t] as f64 * qw[j].0[t] as f64).sum();
+            want.push((acc * qx[i].1 as f64 * qw[j].1 as f64) as f32);
+            exact.push((0..k).map(|t| x[i * k + t] as f64 * w[j * k + t] as f64).sum::<f64>() as f32);
+        }
+    }
+    // isolate: quantization, then the GEMM on the GPU's own int8 values
+    let gx = xq.slice::<i8>();
+    let mism = (0..m * k).filter(|&i| gx[i] as f32 != qx[i / k].0[i % k]).count();
+    let sxg = sx.slice::<f32>();
+    eprintln!("int8 values differing: {mism} of {}; scale0 gpu {} cpu {}", m * k, sxg[0], qx[0].1);
+    let gw = wq.slice::<i8>();
+    let swg = sw.slice::<f32>();
+    let own: Vec<f32> = (0..m * n).map(|e| {
+        let (i, j) = (e / n, e % n);
+        let acc: i64 = (0..k).map(|t| gx[i * k + t] as i64 * gw[j * k + t] as i64).sum();
+        acc as f32 * sxg[i] * swg[j]
+    }).collect();
+    close("int8 gemm vs GPU-quantized ints", y.slice::<f32>(), &own, 1e-4);
+    assert!(mism * 20 < m * k, "quantization differs on {mism} values");
+    close("int8 gemm vs quantized reference", y.slice::<f32>(), &want, 2e-2);
+    close("int8 gemm vs exact", y.slice::<f32>(), &exact, 5e-2);
+}

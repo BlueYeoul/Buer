@@ -26,6 +26,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // Bind first so a second copy fails fast instead of loading 33 GB.
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("listen on 127.0.0.1:{port}"))?;
     let mut k = Krea2::new(&root)?;
+    k.int8 = args.iter().any(|a| a == "--int8");
     let t = std::time::Instant::now();
     eprintln!("buer-image: loading Krea 2 Turbo from {} on {}", root.display(), k.ops.gpu.name());
     k.load_all()?;
