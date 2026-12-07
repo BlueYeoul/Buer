@@ -1,6 +1,6 @@
 //! `<home>/models.json`: the memory budget and the models Buer may load.
 
-use crate::backends::{which, External, Job, Lfm, Server};
+use crate::backends::{which, External, Fastqwen, Job, Lfm, Server};
 use crate::mem::{self, MB};
 use crate::sched::{Backend, Policy, Scheduler};
 use anyhow::{Context, Result};
@@ -79,6 +79,20 @@ pub enum BackendConfig {
         #[serde(default)]
         endpoint: Option<String>,
     },
+    /// fastqwen with partial unload: Buer releases its deepest layers' weights to make room
+    /// (caches kept) and the next request restores them. `cmd` lets Buer also start/stop it.
+    Fastqwen {
+        url: String,
+        #[serde(default = "default_keep")]
+        keep_layers: u32,
+        #[serde(default)]
+        drop: bool,
+        /// Set to let Buer stop and restart it too (`buer models manage`), not only release layers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cmd: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
     /// A command run per job ({prompt} {out} {width} {height} {steps} {seed} are filled in).
     Command {
         cmd: Vec<String>,
@@ -89,6 +103,9 @@ pub enum BackendConfig {
     },
 }
 
+fn default_keep() -> u32 {
+    4
+}
 fn default_warm() -> String {
     "all".into()
 }
@@ -117,13 +134,24 @@ impl ModelsConfig {
             budget_gb: None,
             reserve_gb: default_reserve(),
             models: vec![
-                ModelEntry {
-                    name: "qwen".into(),
-                    kind: "llm".into(),
-                    enabled: true,
-                    note: Some("Main LLM, started by hand: Buer counts it but does not stop it. Switch with `buer models manage qwen`.".into()),
-                    policy: p(36_000, 10, 0),
-                    backend: BackendConfig::External { health_url: Some(format!("{base}/models")), process: Some("fastqwen serve".into()), endpoint: Some(base.into()) },
+                if Fastqwen::supported(base.trim_end_matches("/v1")) {
+                    ModelEntry {
+                        name: "qwen".into(),
+                        kind: "llm".into(),
+                        enabled: true,
+                        note: Some("Main LLM (fastqwen, started by hand). To make room Buer releases its deepest layers' weights; the next request restores them.".into()),
+                        policy: p(40_000, 10, 0),
+                        backend: BackendConfig::Fastqwen { url: base.trim_end_matches("/v1").into(), keep_layers: default_keep(), drop: false, cmd: None, cwd: None },
+                    }
+                } else {
+                    ModelEntry {
+                        name: "qwen".into(),
+                        kind: "llm".into(),
+                        enabled: true,
+                        note: Some("Main LLM, started by hand: Buer counts it but does not stop it. Switch with `buer models manage qwen`.".into()),
+                        policy: p(36_000, 10, 0),
+                        backend: BackendConfig::External { health_url: Some(format!("{base}/models")), process: Some("fastqwen serve".into()), endpoint: Some(base.into()) },
+                    }
                 },
                 ModelEntry { name: "lfm".into(), kind: "vision".into(), enabled: true, note: None, policy: p(2_550, 2, 300), backend: BackendConfig::Lfm { socket: None, warm: "lfm3".into() } },
                 ModelEntry { name: "tts".into(), kind: "tts".into(), enabled: true, note: None, policy: p(1_150, 3, 900), backend: BackendConfig::Builtin },
@@ -217,6 +245,20 @@ impl ModelsConfig {
                     Some(Arc::new(sv))
                 }
                 BackendConfig::External { health_url, process, endpoint } => Some(Arc::new(External { health_url: health_url.clone(), process: process.clone(), endpoint: endpoint.clone() })),
+                BackendConfig::Fastqwen { url, keep_layers, drop, cmd, cwd } => {
+                    let url = url.trim_end_matches('/').trim_end_matches("/v1").to_string();
+                    let server = cmd.as_ref().map(|cmd| {
+                        let mut sv = Server::new(cmd.clone(), format!("{url}/health"));
+                        sv.endpoint = Some(format!("{url}/v1"));
+                        sv.ready_timeout = Duration::from_secs(600);
+                        sv.log = Some(logs.join(format!("{}.log", m.name)));
+                        sv.adopt = true;
+                        sv.cwd = cwd.clone();
+                        sv.pidfile = Some(home.join("run").join(format!("{}.pgid", m.name)));
+                        sv
+                    });
+                    Some(Arc::new(Fastqwen { url, keep_layers: *keep_layers, drop: *drop, server }) as Arc<dyn Backend>)
+                }
                 BackendConfig::Command { cmd, .. } => Some(Arc::new(Job { program: cmd.first().cloned().unwrap_or_default() })),
             };
             if let Some(b) = backend {

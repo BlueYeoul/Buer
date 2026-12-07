@@ -169,6 +169,11 @@ fn print_status(st: &Value, live: bool, mc: &ModelsConfig) {
         if m["transient"] == json!(true) {
             notes.push("per job".into());
         }
+        match m["released_mb"].as_u64() {
+            Some(r) if r > 0 && state == "loaded" => notes.push(format!("{} of weights released", gb(r))),
+            _ if m["partial"] == json!(true) => notes.push("partial unload".into()),
+            _ => {}
+        }
         if let Some(e) = m["error"].as_str() {
             notes.push(format!("\x1b[31m{}\x1b[0m", e.chars().take(80).collect::<String>()));
         }
@@ -285,12 +290,22 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
 }
 
 /// Turn an external model into a server Buer may stop and restart, using the exact command
-/// line, working directory and port of the copy running now.
+/// line, working directory and port of the copy running now. A fastqwen that can release part
+/// of its weights stays a fastqwen: Buer releases layers first and stops it only when that is
+/// not enough.
 fn manage(cfg: &Config, name: &str) -> Result<()> {
     let mut mc = config(cfg)?;
     let e = mc.models.iter_mut().find(|m| m.name == name).with_context(|| format!("no model `{name}` in models.json"))?;
-    let BackendConfig::External { health_url, process, endpoint } = e.backend.clone() else { bail!("`{name}` is already managed by Buer") };
-    let pat = process.clone().context("no `process` pattern to find it by")?;
+    let (pat, health, endpoint, fq) = match e.backend.clone() {
+        BackendConfig::External { health_url, process, endpoint } => {
+            let base = endpoint.clone().or_else(|| health_url.clone()).unwrap_or_default();
+            let base = base.trim_end_matches('/').trim_end_matches("/models").trim_end_matches("/v1").to_string();
+            let fq = (!base.is_empty() && buer_models::backends::Fastqwen::supported(&base)).then(|| (base, 4, false));
+            (process.context("no `process` pattern to find it by")?, health_url, endpoint, fq)
+        }
+        BackendConfig::Fastqwen { url, keep_layers, drop, cmd: None, .. } => ("fastqwen serve".to_string(), None, None, Some((url, keep_layers, drop))),
+        _ => bail!("`{name}` is already managed by Buer"),
+    };
     let out = std::process::Command::new("pgrep").args(["-f", &pat]).output()?;
     let pids: Vec<i32> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
     let pid = match pids[..] {
@@ -304,11 +319,22 @@ fn manage(cfg: &Config, name: &str) -> Result<()> {
         argv[0] = p.display().to_string();
     }
     let cwd = std::process::Command::new("lsof").args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix('n').map(PathBuf::from)));
-    let health = health_url.context("no health_url")?;
-    e.backend = BackendConfig::Server { cmd: argv.clone(), health_url: health, endpoint, env: Default::default(), cwd, ready_timeout_secs: 600, adopt: true };
-    e.note = Some(format!("Managed by Buer since {}: stopped when idle or when memory is needed, restarted on the next request.", chrono::Local::now().format("%Y-%m-%d")));
+    let partial = fq.is_some();
+    e.backend = match fq {
+        Some((url, keep_layers, drop)) => BackendConfig::Fastqwen { url, keep_layers, drop, cmd: Some(argv.clone()), cwd },
+        None => BackendConfig::Server { cmd: argv.clone(), health_url: health.context("no health_url")?, endpoint, env: Default::default(), cwd, ready_timeout_secs: 600, adopt: true },
+    };
+    e.note = Some(if partial {
+        format!("Managed by Buer since {}: deepest layers' weights released when memory is needed (restored on the next request), stopped only when that is not enough.", chrono::Local::now().format("%Y-%m-%d"))
+    } else {
+        format!("Managed by Buer since {}: stopped when idle or when memory is needed, restarted on the next request.", chrono::Local::now().format("%Y-%m-%d"))
+    });
     mc.save(&cfg.home)?;
-    println!("{name} is now managed: Buer may stop it (pid {pid}) to make room and restarts it with:\n  {}", argv.join(" "));
+    if partial {
+        println!("{name} is now managed: Buer releases its deepest layers first, and may stop it (pid {pid}) only if that is not enough. It restarts it with:\n  {}", argv.join(" "));
+    } else {
+        println!("{name} is now managed: Buer may stop it (pid {pid}) to make room and restarts it with:\n  {}", argv.join(" "));
+    }
     if running(cfg) {
         println!("restart modeld (`buer daemon` / `buer models serve`) to apply");
     }

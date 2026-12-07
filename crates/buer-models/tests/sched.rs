@@ -281,3 +281,99 @@ fn concurrent_use_never_exceeds_the_budget() {
     assert!(st["models"].as_array().unwrap().iter().all(|m| m["leases"] == 0));
     assert!(st["used_mb"].as_u64().unwrap() <= 10 * 1024);
 }
+
+/// A model that can give back up to `max_release` of its memory while it stays up (fastqwen).
+struct Partial {
+    w: Arc<World>,
+    max_release: i64,
+    released: AtomicI64,
+    managed: bool,
+}
+
+impl Backend for Partial {
+    fn load(&self) -> Result<()> {
+        bail!("started by hand")
+    }
+    fn unload(&self) -> Result<()> {
+        bail!("not stopped")
+    }
+    fn probe(&self) -> Option<bool> {
+        Some(true)
+    }
+    fn managed(&self) -> bool {
+        self.managed
+    }
+    fn can_release(&self) -> bool {
+        true
+    }
+    fn release(&self, bytes: u64) -> Result<u64> {
+        let have = self.max_release - self.released.load(Ordering::SeqCst);
+        let n = (bytes as i64).min(have).max(0);
+        self.released.fetch_add(n, Ordering::SeqCst);
+        self.w.resident.fetch_sub(n, Ordering::SeqCst);
+        self.w.log.lock().unwrap().push(format!("release {} MB", n / MB as i64));
+        Ok(n as u64)
+    }
+    fn restore(&self) -> Result<()> {
+        let n = self.released.swap(0, Ordering::SeqCst);
+        let now = self.w.resident.fetch_add(n, Ordering::SeqCst) + n;
+        self.w.peak.fetch_max(now, Ordering::SeqCst);
+        self.w.log.lock().unwrap().push(format!("restore {} MB", n / MB as i64));
+        Ok(())
+    }
+    fn released(&self) -> Option<u64> {
+        Some(self.released.load(Ordering::SeqCst) as u64)
+    }
+}
+
+fn add_partial(s: &Scheduler, w: &Arc<World>, gb: u64, releasable_gb: u64) -> Arc<Partial> {
+    let part = Arc::new(Partial { w: w.clone(), max_release: (releasable_gb * GB) as i64, released: AtomicI64::new(0), managed: false });
+    w.resident.fetch_add((gb * GB) as i64, Ordering::SeqCst);
+    s.register("llm", "llm", Policy { cost_mb: gb * 1024, priority: 10, ..p() }, part.clone());
+    part
+}
+
+#[test]
+fn partial_release_makes_exactly_the_room_needed_and_the_next_lease_takes_it_back() {
+    let (s, w) = setup(10);
+    add_partial(&s, &w, 8, 6);
+    add(&s, &w, "img", 4, p());
+    // img (4 GB) next to the 8 GB LLM in a 10 GB budget: 2 GB of the LLM's weights are released.
+    let l = s.acquire("img", T).unwrap();
+    assert_eq!(log(&w), ["release 2048 MB", "load img"]);
+    assert!(s.status()["used_mb"].as_u64().unwrap() <= 10 * 1024);
+    let llm = s.status()["models"].as_array().unwrap().iter().find(|m| m["name"] == "llm").unwrap().clone();
+    assert_eq!((llm["state"].as_str(), llm["released_mb"].as_u64()), (Some("loaded"), Some(2048)));
+    // The LLM is wanted while img is in use: it waits (img is leased) ...
+    let s2 = s.clone();
+    let h = std::thread::spawn(move || s2.acquire("llm", T).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!log(&w).iter().any(|x| x.starts_with("restore")), "{:?}", log(&w));
+    // ... and once img is idle, img is unloaded and the LLM's weights come back.
+    drop(l);
+    h.join().unwrap().unwrap();
+    assert_eq!(log(&w)[2..], ["unload img", "restore 2048 MB"]);
+    assert!(w.peak.load(Ordering::SeqCst) as u64 <= 10 * GB, "peak {} MB", w.peak.load(Ordering::SeqCst) as u64 / MB);
+}
+
+#[test]
+fn partial_release_stops_at_what_the_model_can_give() {
+    let (s, w) = setup(10);
+    add_partial(&s, &w, 8, 1); // only 1 GB releasable (keep_layers)
+    add(&s, &w, "img", 4, p());
+    let e = s.acquire("img", Duration::from_millis(300)).err().unwrap().to_string();
+    assert!(e.contains("timed out"), "{e}");
+    assert_eq!(log(&w), ["release 2048 MB", "release 0 MB"].map(|x| x.replace("2048", "1024")));
+}
+
+#[test]
+fn a_restore_by_someone_else_is_noticed() {
+    let (s, w) = setup(10);
+    let llm = add_partial(&s, &w, 8, 6);
+    add(&s, &w, "img", 4, Policy { transient: true, ..p() });
+    drop(s.acquire("img", T).unwrap());
+    assert_eq!(s.status()["used_mb"].as_u64().unwrap(), 6 * 1024);
+    llm.restore().unwrap(); // another client's request restored it
+    s.tick();
+    assert_eq!(s.status()["used_mb"].as_u64().unwrap(), 8 * 1024);
+}

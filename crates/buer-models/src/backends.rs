@@ -361,3 +361,95 @@ impl Backend for Lfm {
         Some(format!("lfm://{}", self.socket.display()))
     }
 }
+
+/// fastqwen with partial unload (`/admin/weights`): to make room, Buer releases its deepest
+/// layers' weights (the KV and prompt caches stay); the next request restores them while it
+/// computes the layers still in memory. Started by hand unless `server` is given.
+pub struct Fastqwen {
+    /// Base URL, e.g. http://127.0.0.1:23546 (no /v1).
+    pub url: String,
+    pub keep_layers: u32,
+    /// Discard released pages at once (else they stay as reclaimable file cache: a restore
+    /// that finds them is nearly free).
+    pub drop: bool,
+    /// Start/stop it too (a full unload), when set.
+    pub server: Option<Server>,
+}
+
+impl Fastqwen {
+    fn agent(timeout: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new().timeout(timeout).build()
+    }
+
+    fn get(&self, path: &str) -> Option<Value> {
+        Self::agent(Duration::from_secs(3)).get(&format!("{}{path}", self.url)).call().ok()?.into_json().ok()
+    }
+
+    /// One gauge from /metrics.
+    fn metrics(&self) -> Option<std::collections::HashMap<String, f64>> {
+        let text = Self::agent(Duration::from_secs(5)).get(&format!("{}/metrics", self.url)).call().ok()?.into_string().ok()?;
+        Some(
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(' ')?;
+                    Some((k.trim_start_matches("fastqwen_").to_string(), v.trim().parse().ok()?))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a server at `url` supports partial unload.
+    pub fn supported(url: &str) -> bool {
+        Self::agent(Duration::from_secs(2)).get(&format!("{}/admin/weights", url.trim_end_matches('/'))).call().is_ok()
+    }
+}
+
+impl Backend for Fastqwen {
+    fn load(&self) -> Result<()> {
+        match &self.server {
+            Some(s) => s.load(),
+            None => bail!("fastqwen at {} is not running, and Buer does not start it", self.url),
+        }
+    }
+    fn unload(&self) -> Result<()> {
+        match &self.server {
+            Some(s) => s.unload(),
+            None => bail!("Buer does not stop this fastqwen (it only releases part of its weights)"),
+        }
+    }
+    fn probe(&self) -> Option<bool> {
+        Some(http_ok(&format!("{}/health", self.url), Duration::from_secs(2)))
+    }
+    /// The full size: process footprint plus all its GPU weights (resident or released).
+    fn footprint(&self) -> Option<u64> {
+        let m = self.metrics()?;
+        let g = |k: &str| m.get(k).copied().unwrap_or(0.0);
+        let weights = if m.contains_key("weights_resident_bytes") { g("weights_resident_bytes") + g("weights_released_bytes") } else { g("memory_weights_gpu_mapped_bytes") };
+        Some((g("memory_process_footprint_bytes") + weights) as u64)
+    }
+    fn endpoint(&self) -> Option<String> {
+        Some(format!("{}/v1", self.url))
+    }
+    fn managed(&self) -> bool {
+        self.server.is_some()
+    }
+    fn can_release(&self) -> bool {
+        true
+    }
+    fn release(&self, bytes: u64) -> Result<u64> {
+        let v: Value = Self::agent(Duration::from_secs(600))
+            .post(&format!("{}/admin/weights/release", self.url))
+            .send_json(json!({"bytes": bytes, "keep_layers": self.keep_layers, "drop": self.drop}))
+            .with_context(|| format!("release weights of fastqwen at {}", self.url))?
+            .into_json()?;
+        Ok(v["released_bytes"].as_f64().unwrap_or(0.0) as u64)
+    }
+    fn restore(&self) -> Result<()> {
+        Self::agent(Duration::from_secs(10)).post(&format!("{}/admin/weights/restore", self.url)).send_json(json!({})).context("restore fastqwen weights")?;
+        Ok(())
+    }
+    fn released(&self) -> Option<u64> {
+        self.get("/admin/weights")?["released_bytes"].as_f64().map(|b| b as u64)
+    }
+}

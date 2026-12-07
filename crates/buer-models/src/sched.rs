@@ -35,6 +35,24 @@ pub trait Backend: Send + Sync {
     fn managed(&self) -> bool {
         true
     }
+    /// Partial unload: the model can free part of its memory while it stays up (fastqwen
+    /// releases its deepest layers' weights; its caches stay).
+    fn can_release(&self) -> bool {
+        false
+    }
+    /// Free about `bytes`; returns what was freed (0: nothing left to free).
+    fn release(&self, _bytes: u64) -> Result<u64> {
+        Ok(0)
+    }
+    /// Bring back what `release` freed. May finish in the background (fastqwen overlaps it
+    /// with the next request).
+    fn restore(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Bytes released right now, if the backend can tell (something else may have restored it).
+    fn released(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,16 +113,25 @@ struct Entry {
     error: Option<String>,
     /// Unloading failed: do not pick it as a victim again.
     stuck: bool,
+    /// Bytes freed by partial unloads (`Backend::release`) since the last restore.
+    released: u64,
+    /// The last partial unload freed nothing: only a full unload can free more.
+    exhausted: bool,
 }
 
 impl Entry {
     /// What the model counts against the budget: its measured size once it is loaded (an
     /// estimate can be far off: mmap'd weights page in on demand), else the `cost_mb` estimate.
     fn cost(&self) -> u64 {
-        match (self.state, self.measured) {
+        let full = match (self.state, self.measured) {
             (St::Loaded, Some(m)) => m,
             _ => self.policy.cost_mb * MB,
-        }
+        };
+        if self.state == St::Loaded { full.saturating_sub(self.released) } else { full }
+    }
+    /// Can give memory back now: unload it, or release part of it.
+    fn reclaimable(&self) -> bool {
+        self.state == St::Loaded && self.leases == 0 && !self.policy.pinned && !self.stuck && (self.backend.managed() || (self.backend.can_release() && !self.exhausted))
     }
     fn holds_memory(&self) -> bool {
         matches!(self.state, St::Loading | St::Loaded | St::Unloading)
@@ -200,6 +227,8 @@ impl Scheduler {
             load_ms: None,
             error: None,
             stuck: false,
+            released: 0,
+            exhausted: false,
         });
     }
 
@@ -238,9 +267,50 @@ impl Scheduler {
         g.models
             .iter()
             .enumerate()
-            .filter(|(i, e)| *i != except && e.state == St::Loaded && e.leases == 0 && !e.policy.pinned && !e.stuck && e.backend.managed())
+            .filter(|(i, e)| *i != except && e.reclaimable())
             .min_by_key(|(_, e)| (e.policy.priority, e.last_used))
             .map(|(i, _)| i)
+    }
+
+    /// Free memory from victim `v`: a partial unload of `short` bytes when it supports one,
+    /// else a full unload.
+    fn make_room<'a>(&'a self, g: MutexGuard<'a, State>, v: usize, short: u64, why: &str) -> MutexGuard<'a, State> {
+        let e = &g.models[v];
+        if e.backend.can_release() && !e.exhausted {
+            self.shrink(g, v, short.max(MB), why)
+        } else {
+            self.evict(g, v, why)
+        }
+    }
+
+    fn shrink<'a>(&'a self, mut g: MutexGuard<'a, State>, i: usize, bytes: u64, why: &str) -> MutexGuard<'a, State> {
+        g.models[i].state = St::Unloading;
+        let (name, backend) = (g.models[i].name.clone(), g.models[i].backend.clone());
+        self.note(&mut g, format!("release {} MB of {name}: {why}", bytes / MB));
+        drop(g);
+        let t = Instant::now();
+        let r = backend.release(bytes);
+        let mut g = self.lock();
+        if let Some(i) = Self::idx(&g, &name) {
+            g.models[i].state = St::Loaded;
+            let msg = match r {
+                Ok(0) => {
+                    g.models[i].exhausted = true;
+                    format!("{name}: nothing left to release")
+                }
+                Ok(n) => {
+                    g.models[i].released += n;
+                    format!("released {} MB of {name} in {} ms", n / MB, t.elapsed().as_millis())
+                }
+                Err(err) => {
+                    g.models[i].exhausted = true;
+                    format!("release of {name} failed: {err:#}")
+                }
+            };
+            self.note(&mut g, msg);
+        }
+        self.cv.notify_all();
+        g
     }
 
     /// Unload model `i` (lock released while the backend works). Returns the guard.
@@ -272,7 +342,15 @@ impl Scheduler {
     }
 
     /// Apply what a probe saw, unless the scheduler is in the middle of changing the model.
-    fn apply_probe(e: &mut Entry, up: Option<bool>, size: Option<u64>) {
+    fn apply_probe(e: &mut Entry, up: Option<bool>, size: Option<u64>, released: Option<u64>) {
+        if let Some(r) = released {
+            if !matches!(e.state, St::Loading | St::Unloading) && e.leases == 0 {
+                if r < e.released {
+                    e.exhausted = false; // restored by someone else (another client's request)
+                }
+                e.released = r;
+            }
+        }
         if !matches!(e.state, St::Loading | St::Unloading) && e.leases == 0 {
             if let Some(up) = up {
                 e.state = if up { St::Loaded } else { St::Unloaded };
@@ -295,10 +373,10 @@ impl Scheduler {
         let (name, backend) = (e.name.clone(), e.backend.clone());
         drop(g);
         let up = backend.probe();
-        let size = if up == Some(true) { backend.footprint() } else { None };
+        let (size, rel) = if up == Some(true) { (backend.footprint(), backend.released()) } else { (None, None) };
         let mut g = self.lock();
         if let Some(i) = Self::idx(&g, &name) {
-            Self::apply_probe(&mut g.models[i], up, size);
+            Self::apply_probe(&mut g.models[i], up, size, rel);
         }
         g
     }
@@ -326,6 +404,31 @@ impl Scheduler {
             g = self.probe_external(g, i);
             let Some(i) = Self::idx(&g, name) else { continue };
             match g.models[i].state {
+                St::Loaded if g.models[i].released > 0 => {
+                    // Partly unloaded: take the released memory back, then restore (in the background).
+                    let need = g.models[i].released;
+                    let used = Self::used(&g);
+                    if used + need <= self.budget {
+                        let e = &mut g.models[i];
+                        e.released = 0;
+                        e.exhausted = false;
+                        let (backend, name) = (e.backend.clone(), e.name.clone());
+                        self.note(&mut g, format!("restore {name} ({} MB)", need / MB));
+                        drop(g);
+                        let r = backend.restore();
+                        g = self.lock();
+                        if let Err(err) = r {
+                            self.note(&mut g, format!("restore of {name} failed: {err:#}"));
+                        }
+                        continue;
+                    }
+                    if g.waiting.front() == Some(&ticket) {
+                        if let Some(v) = Self::victim(&g, i) {
+                            g = self.make_room(g, v, used + need - self.budget, &format!("{name} needs {} MB back", need / MB));
+                            continue;
+                        }
+                    }
+                }
                 St::Loaded => {
                     let e = &mut g.models[i];
                     e.leases += 1;
@@ -346,18 +449,20 @@ impl Scheduler {
                     let fits = Self::used(&g) + need <= self.budget;
                     if fits {
                         // Fits the budget; also leave the system its reserve when we can.
-                        if self.sys.available().saturating_sub(self.reserve) < need {
+                        let room = self.sys.available().saturating_sub(self.reserve);
+                        if room < need {
                             if let Some(v) = Self::victim(&g, i) {
-                                g = self.evict(g, v, &format!("system memory low for {name}"));
+                                g = self.make_room(g, v, need - room, &format!("system memory low for {name}"));
                                 continue;
                             }
                         }
                         return self.load_inner(g, i);
                     }
                     if head {
-                        // Make room: the oldest waiter unloads idle models one at a time.
+                        // Make room: the oldest waiter frees idle models one at a time.
                         if let Some(v) = Self::victim(&g, i) {
-                            g = self.evict(g, v, &format!("{name} needs {} MB", need / MB));
+                            let short = Self::used(&g) + need - self.budget;
+                            g = self.make_room(g, v, short, &format!("{name} needs {} MB", need / MB));
                             continue;
                         }
                     }
@@ -456,18 +561,18 @@ impl Scheduler {
         // Probe every model (a managed server may have crashed, an external one may have
         // been started or stopped) without holding the lock.
         let backends: Vec<(String, Arc<dyn Backend>)> = self.lock().models.iter().map(|e| (e.name.clone(), e.backend.clone())).collect();
-        let seen: Vec<(String, Option<bool>, Option<u64>)> = backends
+        let seen: Vec<(String, Option<bool>, Option<u64>, Option<u64>)> = backends
             .into_iter()
             .map(|(n, b)| {
                 let up = b.probe();
-                let size = if up != Some(false) { b.footprint() } else { None };
-                (n, up, size)
+                let (size, rel) = if up != Some(false) { (b.footprint(), b.released()) } else { (None, None) };
+                (n, up, size, rel)
             })
             .collect();
         let mut g = self.lock();
-        for (n, up, size) in seen {
+        for (n, up, size, rel) in seen {
             if let Some(i) = Self::idx(&g, &n) {
-                Self::apply_probe(&mut g.models[i], up, size);
+                Self::apply_probe(&mut g.models[i], up, size, rel);
             }
         }
         loop {
@@ -480,9 +585,13 @@ impl Scheduler {
                 None => break,
             }
         }
-        while self.sys.available() < self.reserve {
+        loop {
+            let avail = self.sys.available();
+            if avail >= self.reserve {
+                break;
+            }
             match Self::victim(&g, usize::MAX) {
-                Some(v) => g = self.evict(g, v, "system memory pressure"),
+                Some(v) => g = self.make_room(g, v, self.reserve - avail, "system memory pressure"),
                 None => break,
             }
         }
@@ -520,7 +629,7 @@ impl Scheduler {
                 json!({
                     "name": e.name, "kind": e.kind,
                     "state": format!("{:?}", e.state).to_lowercase(),
-                    "leases": e.leases, "cost_mb": e.cost() / MB, "estimate_mb": e.policy.cost_mb, "measured_mb": e.measured.map(|m| m / MB),
+                    "leases": e.leases, "cost_mb": e.cost() / MB, "estimate_mb": e.policy.cost_mb, "released_mb": e.released / MB, "partial": e.backend.can_release(), "measured_mb": e.measured.map(|m| m / MB),
                     "priority": e.policy.priority, "pinned": e.policy.pinned, "transient": e.policy.transient,
                     "managed": e.backend.managed(), "idle_s": now.duration_since(e.last_used).as_secs(),
                     "loads": e.loads, "evictions": e.evictions, "load_ms": e.load_ms, "error": e.error,

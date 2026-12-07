@@ -98,6 +98,11 @@ How it behaves:
 - **Measured sizes:** `cost_mb` is only the estimate used before a load. Once a model is
   loaded, its measured size counts instead. The measurement is the larger of the process
   footprint and its resident size, so file-mapped weights (Core AI, mmap'd FP8) are counted.
+- **Partial unload:** a model that supports it (fastqwen with `/admin/weights`) gives back only
+  as much as is needed. Its deepest layers' weights are released while the first layers and
+  every cache (KV, prefix) stay, and modeld stops it only if that is not enough. The next
+  lease restores the layers, and fastqwen computes the resident layers while the rest is read
+  back in. `buer models status` shows how much is released.
 - **Idle and pressure:** models idle past `idle_secs` are unloaded. When system memory falls
   below `reserve_gb`, idle models are unloaded until it recovers.
 - **Process cleanup:** servers run in their own process group and are stopped together
@@ -114,7 +119,8 @@ Model types in `~/.buer/models.json`:
 | `builtin` | yes (inside modeld) | `tts`, `stt` |
 | `lfm` | yes (warm-up / `unload` RPC) | `lfm` |
 | `server` | yes (spawns `cmd`, waits for `health_url`) | an image or LLM server |
-| `external` | no: counted, never stopped | `qwen` (fastqwen, started by hand) |
+| `fastqwen` | releases layers; stops it only with `cmd` (`buer models manage qwen`) | `qwen` (fastqwen `partial-unload` build) |
+| `external` | no: counted, never stopped | `qwen` (an older fastqwen, started by hand) |
 | `command` | runs once per job | `mflux-generate-qwen …` |
 
 To add an image model, take one of the two disabled templates, `qwen-image` (command)
