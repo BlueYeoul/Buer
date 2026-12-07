@@ -34,6 +34,26 @@ const MAX_UPLOAD: u64 = 10 * 1024 * 1024;
 
 const PROMPT: &str = "You are talking with your owner through Discord. Keep replies short and in Discord markdown (under about 1500 characters unless asked for more). To deliver a file you made, call `send_file`. Risky commands are put to the owner for approval in the chat; ask before anything irreversible or that sends something on their behalf.";
 
+/// Who owns the application: the team owner for a team application.
+pub fn owner_id(app: &Value) -> Option<String> {
+    app["team"]["owner_user_id"].as_str().or_else(|| app["owner"]["id"].as_str()).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// Whether the Message Content intent is on (GATEWAY_MESSAGE_CONTENT or its _LIMITED variant).
+pub fn has_message_content(app: &Value) -> bool {
+    app["flags"].as_u64().unwrap_or(0) & ((1 << 18) | (1 << 19)) != 0
+}
+
+pub fn invite_url(bot_id: &str) -> String {
+    format!("https://discord.com/oauth2/authorize?client_id={bot_id}&scope=bot&permissions={PERMISSIONS}")
+}
+
+/// The pid of a bot started in the background by `buer discord start`, if it still runs.
+pub fn bot_pid(cfg: &Config) -> Option<i32> {
+    let pid: i32 = std::fs::read_to_string(cfg.home.join("discord.pid")).ok()?.trim().parse().ok()?;
+    (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+}
+
 pub fn token_path(cfg: &Config) -> PathBuf {
     cfg.home.join("discord_token")
 }
@@ -110,6 +130,11 @@ impl Rest {
 
     pub fn me(&self) -> Result<Value> {
         self.call("GET", "/users/@me", None)
+    }
+
+    /// The bot's application: its owner and flags (intents).
+    pub fn application(&self) -> Result<Value> {
+        self.call("GET", "/oauth2/applications/@me", None)
     }
 
     /// Send text, split into messages under Discord's 2000-character limit.

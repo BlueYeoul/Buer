@@ -536,6 +536,8 @@ fn daemon_running(cfg: &Config) -> bool {
 const DISCORD_HELP: &str = "buer discord — talk to Buer from Discord
 
   buer discord                 run the bot (keep it running, like `buer daemon`)
+  buer discord setup           guided setup: token, owner, intent check, invite, start
+  buer discord start | stop    run the bot in the background (log ~/.buer/logs/discord.log)
   buer discord token           read the bot token from stdin and store it (mode 600)
   buer discord allow USER_ID   let this Discord user give instructions (your own ID)
   buer discord deny USER_ID    remove a user
@@ -552,6 +554,129 @@ turn on Message Content Intent (Bot → Privileged Gateway Intents), copy its to
 DMs to the bot always work; in servers, mention it.";
 
 /// Change one field of the `discord` section in config.json, leaving the rest as written.
+fn store_discord_token(cfg: &Config, t: &str) -> Result<serde_json::Value> {
+    if t.is_empty() {
+        bail!("no token given (try: pbpaste | buer discord token)");
+    }
+    let me = discord::Rest::new(t).me().context("Discord rejected this token")?;
+    let path = discord::token_path(cfg);
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    f.write_all(t.as_bytes())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(me)
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new(std::env::var("BUER_OPEN").unwrap_or_else(|_| "open".into())).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+}
+
+/// Run the bot in the background, detached from this terminal (log in logs/discord.log).
+fn discord_start(cfg: &Config) -> Result<i32> {
+    if let Some(pid) = discord::bot_pid(cfg) {
+        println!("the Discord bot is already running (pid {pid})");
+        return Ok(pid);
+    }
+    let logs = cfg.home.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("discord.log"))?;
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["discord", "run"])
+        .env("BUER_HOME", &cfg.home)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .context("start the Discord bot")?;
+    let pid = child.id() as i32;
+    std::fs::write(cfg.home.join("discord.pid"), pid.to_string())?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    if discord::bot_pid(cfg).is_none() {
+        bail!("the bot exited at once; see {}", logs.join("discord.log").display());
+    }
+    println!("the Discord bot runs in the background (pid {pid}); log: {}", logs.join("discord.log").display());
+    Ok(pid)
+}
+
+/// `buer discord setup`: everything but what needs the user's Discord account. The token goes
+/// from the user (hidden typing or the clipboard) straight into ~/.buer/discord_token.
+fn discord_setup(cfg: &Config) -> Result<()> {
+    let line = |prompt: &str| -> Result<String> {
+        eprint!("{prompt}");
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s)?;
+        Ok(s.trim().to_string())
+    };
+    let token = match discord::token(cfg) {
+        Ok(t) if discord::Rest::new(&t).me().is_ok() => {
+            println!("✓ a working bot token is already stored");
+            t
+        }
+        _ => {
+            println!("1. Discord Developer Portal opens in your browser. There:");
+            println!("   New Application → name it (e.g. Buer) → Create");
+            println!("   Bot tab → turn on \"Message Content Intent\" → Save Changes");
+            println!("   Bot tab → Reset Token → Copy");
+            open_url("https://discord.com/developers/applications");
+            loop {
+                let typed = {
+                    let _quiet = tui::Quiet::new();
+                    line("\n   Paste the token here (it is not shown), or just press Enter to take it from the clipboard: ")?
+                };
+                eprintln!();
+                let t = if typed.is_empty() {
+                    String::from_utf8_lossy(&std::process::Command::new("pbpaste").output()?.stdout).trim().to_string()
+                } else {
+                    typed
+                };
+                match store_discord_token(cfg, &t) {
+                    Ok(me) => {
+                        println!("✓ token stored for bot {} ({})", me["username"].as_str().unwrap_or("?"), discord::token_path(cfg).display());
+                        break t;
+                    }
+                    Err(e) => println!("✗ {e:#}. Copy the token again (Bot tab → Reset Token)."),
+                }
+            }
+        }
+    };
+    let rest = discord::Rest::new(&token);
+    let me = rest.me()?;
+    let bot_id = me["id"].as_str().unwrap_or("").to_string();
+    let mut app = rest.application()?;
+
+    // The owner is the person who made the application: allow them.
+    match discord::owner_id(&app) {
+        Some(owner) => {
+            edit_discord_config(cfg, |d| list_edit(d, "allowed_users", &owner, true))?;
+            println!("✓ only you (Discord user {owner}, the application's owner) can give Buer instructions");
+        }
+        None => println!("! could not read the application's owner: run `buer discord allow <your user ID>`"),
+    }
+
+    if !discord::has_message_content(&app) {
+        open_url(&format!("https://discord.com/developers/applications/{bot_id}/bot"));
+        loop {
+            println!("✗ Message Content Intent is off, so the bot cannot read your messages.");
+            line("   The bot page is open: turn it on, Save Changes, then press Enter here: ")?;
+            app = rest.application()?;
+            if discord::has_message_content(&app) {
+                break;
+            }
+        }
+    }
+    println!("✓ Message Content Intent is on");
+
+    let invite = discord::invite_url(&bot_id);
+    println!("2. Add the bot to a server (optional; DMs work without it). The invite page opens:\n   {invite}");
+    open_url(&invite);
+
+    discord_start(cfg)?;
+    println!("\nDone. Send the bot a DM, or mention @{} in your server. `buer discord stop` stops it.", me["username"].as_str().unwrap_or("Buer"));
+    Ok(())
+}
+
 fn edit_discord_config(cfg: &Config, f: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
     let path = cfg.home.join("config.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -591,18 +716,27 @@ fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
         "token" => {
             let mut t = String::new();
             std::io::stdin().read_line(&mut t)?;
-            let t = t.trim();
-            if t.is_empty() {
-                bail!("no token on stdin (try: pbpaste | buer discord token)");
-            }
-            let me = discord::Rest::new(t).me().context("Discord rejected this token")?;
-            let path = discord::token_path(&cfg);
-            std::fs::write(&path, t)?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            println!("stored token for bot {} ({}) in {}", me["username"].as_str().unwrap_or("?"), me["id"].as_str().unwrap_or("?"), path.display());
+            let me = store_discord_token(&cfg, t.trim())?;
+            println!("stored token for bot {} ({}) in {}", me["username"].as_str().unwrap_or("?"), me["id"].as_str().unwrap_or("?"), discord::token_path(&cfg).display());
             Ok(())
         }
+        "setup" => discord_setup(&cfg),
+        "start" => {
+            discord_start(&cfg)?;
+            Ok(())
+        }
+        "stop" => match discord::bot_pid(&cfg) {
+            Some(pid) => {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                let _ = std::fs::remove_file(cfg.home.join("discord.pid"));
+                println!("stopped the Discord bot (pid {pid})");
+                Ok(())
+            }
+            None => {
+                println!("the Discord bot is not running in the background");
+                Ok(())
+            }
+        },
         "allow" | "deny" => {
             let id = discord_id(&p)?;
             let add = p[0] == "allow";
@@ -629,7 +763,8 @@ fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
             let me = discord::Rest::new(&token).me()?;
             let id = me["id"].as_str().unwrap_or("?");
             println!("bot        {} ({id})", me["username"].as_str().unwrap_or("?"));
-            println!("invite     https://discord.com/oauth2/authorize?client_id={id}&scope=bot&permissions={}", discord::PERMISSIONS);
+            println!("invite     {}", discord::invite_url(id));
+            println!("running    {}", discord::bot_pid(&cfg).map_or("no (`buer discord start`)".to_string(), |p| format!("yes, pid {p} (log ~/.buer/logs/discord.log)")));
             println!("owners     {:?}", cfg.discord.allowed_users);
             println!("free       {:?}", cfg.discord.free_channels);
             println!("notify     {}", cfg.discord.notify_channel.as_deref().unwrap_or("-"));

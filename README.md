@@ -107,11 +107,16 @@ In a live run, Qwen defined a `msg-classifier` on the fast model and classified 
 ## Discord
 
 ```bash
-pbpaste | buer discord token     # bot token → ~/.buer/discord_token (mode 600)
-buer discord allow <your user ID>
-buer discord status              # bot name and invite link
-buer discord                     # run the bot
+buer discord setup               # guided: token, owner, intent check, invite, start
+buer discord status              # bot name, invite link, running or not
+buer discord start | stop        # run the bot in the background (logs/discord.log)
 ```
+
+`setup` opens the Developer Portal and takes the token either typed hidden or from the
+clipboard, then checks it. It allows the application's owner (you) automatically, and waits
+until Message Content Intent is on. Then it opens the invite page and starts the bot in the
+background. The manual steps still work: `pbpaste | buer discord token`,
+`buer discord allow <user ID>`, and `buer discord` in the foreground.
 
 - **Owner only.** Buer acts only for allowed user IDs and refuses everyone else. In servers it answers when mentioned, or anywhere in channels added with `buer discord free`. DMs always work.
 - **One conversation per channel.** Each channel keeps its own session; `/new` starts over.
