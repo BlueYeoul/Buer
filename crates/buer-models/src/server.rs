@@ -151,6 +151,12 @@ impl Client {
         Some(Client { out: s, inp })
     }
 
+    /// A handle that can hang up this connection from another thread (modeld then cancels
+    /// the request in flight).
+    pub fn hangup_handle(&self) -> Result<UnixStream> {
+        Ok(self.out.try_clone()?)
+    }
+
     pub fn call(&mut self, req: Value) -> Result<Value> {
         writeln!(self.out, "{req}")?;
         let mut line = String::new();

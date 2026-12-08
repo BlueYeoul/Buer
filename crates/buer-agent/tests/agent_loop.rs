@@ -260,3 +260,43 @@ fn risky_command_policy_is_read_live() {
     assert!(shell_result(&unattended).contains("unattended"), "cron still refuses");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_scoped_interrupt_stops_one_turn_and_the_next_turn_continues_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let events = Arc::new(Mutex::new(vec![]));
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = flag.clone();
+    let llm = Arc::new(Scripted {
+        calls: Mutex::new(0),
+        f: Box::new(move |m, _| {
+            let text: Vec<String> = m.iter().map(|x| x.text().to_string()).collect();
+            if text.iter().any(|t| t.contains("and make it blue")) {
+                // The continuing turn sees the first request and the work already done.
+                assert!(text.iter().any(|t| t == "draw a fox"), "{text:?}");
+                assert!(m.iter().any(|x| matches!(x, Message::Tool { .. })), "earlier tool results kept");
+                return say("one answer: a blue fox");
+            }
+            // First turn: a new message arrives during the second tool call.
+            if m.iter().filter(|x| matches!(x, Message::Tool { .. })).count() == 1 {
+                f2.store(true, Ordering::SeqCst);
+            }
+            call("ls", json!({}))
+        }),
+    });
+    let (rt, dir) = runtime(llm, events);
+    let mut a = Agent::main(rt, "");
+    let r = buer_agent::interrupt::scoped(Some(flag.clone()), || {
+        // The flag is this conversation's only: another thread does not see it.
+        let other = std::thread::spawn(|| buer_agent::interrupt::requested());
+        let r = a.run(Message::user("draw a fox"));
+        assert!(!other.join().unwrap());
+        r
+    });
+    assert!(buer_agent::interrupt::is(&r.unwrap_err()));
+    assert!(!buer_agent::interrupt::requested(), "the scope ended with the call");
+    flag.store(false, Ordering::SeqCst);
+    let (text, _) = buer_agent::interrupt::scoped(Some(flag), || a.run(Message::user("(more) and make it blue"))).unwrap();
+    assert_eq!(text, "one answer: a blue fox");
+    std::fs::remove_dir_all(dir).ok();
+}

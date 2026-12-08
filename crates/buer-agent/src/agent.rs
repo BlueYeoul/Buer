@@ -187,8 +187,12 @@ impl Agent {
             stats.tool_calls += calls.len();
             let results: Vec<(bool, ToolOutput)> = if calls.len() > 1 && calls.iter().all(|c| c.name == "task") {
                 let this: &Agent = self;
+                let flag = crate::interrupt::current();
                 std::thread::scope(|s| {
-                    let hs: Vec<_> = calls.iter().map(|c| s.spawn(move || this.call_tool(c))).collect();
+                    let hs: Vec<_> = calls.iter().map(|c| {
+                        let flag = flag.clone();
+                        s.spawn(move || crate::interrupt::scoped(flag, || this.call_tool(c)))
+                    }).collect();
                     hs.into_iter().map(|h| h.join().unwrap_or_else(|_| (false, ToolOutput::text("Error: subagent thread crashed")))).collect()
                 })
             } else {

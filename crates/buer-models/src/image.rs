@@ -182,17 +182,29 @@ impl Drop for Watch {
 }
 
 /// Send an image request to modeld and call `on_progress` with the job's progress record
-/// about twice a second until it finishes.
-pub fn generate_watched(home: &Path, mut req: Value, on_progress: &mut dyn FnMut(&Value)) -> Result<Value> {
+/// about twice a second until it finishes. When `stop()` turns true, hang up: modeld cancels
+/// the job, and this returns an error.
+pub fn generate_watched(home: &Path, mut req: Value, on_progress: &mut dyn FnMut(&Value), stop: &dyn Fn() -> bool) -> Result<Value> {
     use crate::server::Client;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let id = format!("{}-{}", std::process::id(), now.as_nanos() % 1_000_000_000_000);
     req["job"] = json!(id);
     let mut c = Client::connect(home).context("modeld is not running (`buer models serve`, or `buer daemon`)")?;
+    let hangup = c.hangup_handle()?;
     let h = std::thread::spawn(move || c.call(req));
     let mut poll = Client::connect(home);
+    let mut tick = 0u32;
     while !h.is_finished() {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
+        if stop() {
+            let _ = hangup.shutdown(std::net::Shutdown::Both);
+            let _ = h.join();
+            bail!("image generation stopped");
+        }
+        tick += 1;
+        if tick % 5 != 0 {
+            continue;
+        }
         if let Some(Ok(v)) = poll.as_mut().map(|c| c.call(json!({"op": "job", "id": id}))) {
             if !v.is_null() && !h.is_finished() {
                 on_progress(&v);

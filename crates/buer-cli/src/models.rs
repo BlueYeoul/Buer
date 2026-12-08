@@ -265,7 +265,7 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
                         last = key;
                     }
                 }
-            });
+            }, &|| false);
             if tty {
                 eprint!("\r\x1b[2K");
             }

@@ -45,7 +45,11 @@ impl Tool for GenerateImage {
             req["out"] = json!(p);
         }
         Client::connect(&cx.rt.cfg.home).context("the model scheduler is not running; start it with `buer models serve` (or run `buer daemon`, which includes it)")?;
-        let r = buer_models::image::generate_watched(&cx.rt.cfg.home, req, &mut |v| cx.emit(Event::ToolStatus(v.clone())))?;
+        // An interrupted turn stops the image too (modeld cancels it when we hang up).
+        let r = match buer_models::image::generate_watched(&cx.rt.cfg.home, req, &mut |v| cx.emit(Event::ToolStatus(v.clone())), &crate::interrupt::requested) {
+            Err(_) if crate::interrupt::requested() => return Err(crate::interrupt::Interrupted.into()),
+            r => r?,
+        };
         let mut text = format!("Saved {} ({}, {} s", r["path"].as_str().unwrap_or("?"), r["model"].as_str().unwrap_or("?"), r["seconds"]);
         if r["waited_seconds"].as_f64().unwrap_or(0.0) >= 1.0 {
             text.push_str(&format!(", after waiting {} s for memory", r["waited_seconds"]));

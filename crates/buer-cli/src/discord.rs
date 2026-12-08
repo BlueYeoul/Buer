@@ -305,7 +305,7 @@ struct Bot {
     voice: Arc<Voice>,
     /// Channel → the approval prompt waiting for an answer (approvals in a channel are serial).
     pending: Mutex<HashMap<String, Sender<String>>>,
-    workers: Mutex<HashMap<String, Sender<Job>>>,
+    workers: Mutex<HashMap<String, Worker>>,
     refused: Mutex<HashMap<String, Instant>>,
 }
 
@@ -313,6 +313,30 @@ struct Job {
     text: String,
     attachments: Vec<Value>,
 }
+
+impl Job {
+    /// Fold a later message into this one (texts in order, all attachments).
+    fn merge(&mut self, more: Job) {
+        if !more.text.trim().is_empty() {
+            if !self.text.trim().is_empty() {
+                self.text.push_str("\n\n");
+            }
+            self.text.push_str(&more.text);
+        }
+        self.attachments.extend(more.attachments);
+    }
+}
+
+/// A channel's conversation thread. A message that arrives while it is answering stops the
+/// turn (`stop`) and is answered together with what came before, in one reply.
+struct Worker {
+    tx: Sender<Job>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+/// Opens the turn that continues an interrupted one.
+const MORE: &str = "(While you were working on the request above, the user sent the message below. Your work so far is kept: continue from it, take this into account, and give one answer that covers everything.)";
 
 enum End {
     Reconnect,
@@ -532,19 +556,22 @@ impl Bot {
         }
         let job = Job { text, attachments };
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = workers.entry(channel.to_string()).or_insert_with(|| {
+        let w = workers.entry(channel.to_string()).or_insert_with(|| {
             let (tx, rx) = channel_pair();
-            let bot = self.clone();
-            let ch = channel.to_string();
-            std::thread::Builder::new().name(format!("discord-{ch}")).spawn(move || bot.worker(&ch, rx)).expect("spawn worker");
-            tx
+            let (busy, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (bot, ch, b2, s2) = (self.clone(), channel.to_string(), busy.clone(), stop.clone());
+            std::thread::Builder::new().name(format!("discord-{ch}")).spawn(move || bot.worker(&ch, rx, b2, s2)).expect("spawn worker");
+            Worker { tx, busy, stop }
         });
-        if tx.send(job).is_err() {
+        if w.tx.send(job).is_err() {
             workers.remove(channel);
+        } else if w.busy.load(Ordering::SeqCst) {
+            // Mid-answer: stop it; the worker picks this message up with the earlier one.
+            w.stop.store(true, Ordering::SeqCst);
         }
     }
 
-    fn worker(self: Arc<Self>, channel: &str, rx: Receiver<Job>) {
+    fn worker(self: Arc<Self>, channel: &str, rx: Receiver<Job>, busy: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
         let session_file = self.cfg.home.join("sessions").join(format!("discord-{channel}.json"));
         let new_agent = |bot: &Arc<Bot>| -> Agent {
             let approver: Arc<dyn Approver> = Arc::new(DiscordApprover { bot: bot.clone(), channel: channel.to_string(), one_at_a_time: Mutex::new(()) });
@@ -593,13 +620,24 @@ impl Bot {
                 eprintln!("buer discord: could not resume {channel}: {e:#}");
             }
         }
-        for job in rx {
+        let mut continuing = false;
+        while let Ok(mut job) = rx.recv() {
+            // Messages that piled up are one turn.
+            while let Ok(more) = rx.try_recv() {
+                job.merge(more);
+            }
             if matches!(job.text.as_str(), "/new" | "!new" | "/reset" | "!reset") {
                 agent = new_agent(&self);
+                continuing = false;
                 let _ = std::fs::remove_file(&session_file);
                 let _ = self.rest.send(channel, "새 대화를 시작합니다.");
                 continue;
             }
+            if continuing {
+                job.text = format!("{MORE}\n\n{}", job.text);
+            }
+            stop.store(false, Ordering::SeqCst);
+            busy.store(true, Ordering::SeqCst);
             let done = Arc::new(AtomicBool::new(false));
             let typing = {
                 let (rest, ch, done) = (self.rest.clone(), channel.to_string(), done.clone());
@@ -616,9 +654,18 @@ impl Bot {
                 })
             };
             let (input, spoken) = self.prepare(&job);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.run(input)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buer_agent::interrupt::scoped(Some(stop.clone()), || agent.run(input))));
+            busy.store(false, Ordering::SeqCst);
             done.store(true, Ordering::Relaxed);
             let _ = typing.join();
+            // Stopped by a newer message: no reply now; the next turn answers both.
+            continuing = matches!(&result, Ok(Err(e)) if buer_agent::interrupt::is(e));
+            if continuing {
+                if let Err(e) = agent.save_session(&session_file) {
+                    eprintln!("buer discord: save session: {e:#}");
+                }
+                continue;
+            }
             let reply = match result {
                 Ok(Ok((text, _))) => text,
                 Ok(Err(e)) => format!("⚠️ 오류: {e:#}"),
@@ -799,6 +846,15 @@ pub fn notify(cfg: &Config, title: &str, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn piled_up_messages_merge_in_order() {
+        let mut j = Job { text: "draw a fox".into(), attachments: vec![json!({"filename": "a.png"})] };
+        j.merge(Job { text: String::new(), attachments: vec![json!({"filename": "b.png"})] });
+        j.merge(Job { text: "make it blue".into(), attachments: vec![] });
+        assert_eq!(j.text, "draw a fox\n\nmake it blue");
+        assert_eq!(j.attachments.len(), 2);
+    }
 
     #[test]
     fn image_prompt_is_quoted() {
