@@ -33,6 +33,9 @@ const SYS: &str = "<|im_start|>system\nComprehend and analyze the provided promp
 const USER: &str = "<|im_start|>user\n";
 const SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
 const MAX_PROMPT: usize = 1024;
+const IMAGE_PAD: &str = "<|image_pad|>";
+/// The pipeline's default `output_resolution`: condition images are resized to this area.
+pub const COND_RES: usize = 1024;
 
 pub const TE: TeSpec = TeSpec { d: CTX, ff: 12288, prefix: "model.language_model", tokenizer: "processor/tokenizer.json", taps: &[36], bf16_stream: true };
 
@@ -210,11 +213,6 @@ fn rope(pos: &[[i64; 3]]) -> (Vec<f32>, Vec<f32>) {
     (c, s)
 }
 
-/// Positions of `lt` text tokens (shared on all axes).
-fn text_positions(lt: usize) -> Vec<[i64; 3]> {
-    (0..lt as i64).map(|t| [t, t, t]).collect()
-}
-
 /// Positions of the target image after `lt` text tokens: frame frozen at `lt`, height and width
 /// centred on zero.
 fn image_positions(lt: usize, gh: usize, gw: usize) -> Vec<[i64; 3]> {
@@ -321,6 +319,23 @@ impl Scratch {
 pub struct Prefix {
     kv: Vec<Buf>,
     pub lt: usize,
+    /// Rotary frame position of the target image (the position after the whole prefix).
+    pub frame: usize,
+}
+
+/// One stretch of the transformer's joint prefix: `Text(row, n)` takes n rows of the encoder
+/// output from `row`; `Image(tokens, gh, gw)` is a condition image's packed latent [gh·gw, 64].
+pub enum Run<'a> {
+    Text(usize, usize),
+    Image(&'a [f32], usize, usize),
+}
+
+/// The text encoder's output for an edit prompt: [lt, 4096] rows (image placeholder rows
+/// included) and where each image's placeholders sit, as (row, count).
+pub struct EditText {
+    pub enc: Buf,
+    pub lt: usize,
+    pub slots: Vec<(usize, usize)>,
 }
 
 pub struct QwenImage {
@@ -329,6 +344,11 @@ pub struct QwenImage {
     pub te: Option<TextEncoder>,
     pub tr: Option<Transformer>,
     pub vae: Option<crate::vae::Decoder>,
+    /// Loaded on the first edit: the text encoder's vision tower and the VAE encoder.
+    pub vision: Option<crate::vision::Vision>,
+    pub vae_enc: Option<crate::vae::Encoder>,
+    /// The current edit's encoded prompt and condition latents, between encoding and prefix.
+    edit: Option<(EditText, Vec<(Vec<f32>, usize, usize)>)>,
     pub low_memory: bool,
     pub int8: bool,
     /// Set from another thread to stop the current image at its next step.
@@ -346,7 +366,7 @@ pub fn find_snapshot() -> Option<PathBuf> {
 
 impl QwenImage {
     pub fn new(root: &Path) -> Result<QwenImage> {
-        Ok(QwenImage { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false, cancel: Default::default() })
+        Ok(QwenImage { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, vision: None, vae_enc: None, edit: None, low_memory: false, int8: false, cancel: Default::default() })
     }
 
     pub fn load_all(&mut self) -> Result<()> {
@@ -400,6 +420,105 @@ impl QwenImage {
         Ok((ids, drop))
     }
 
+    fn load_edit(&mut self) -> Result<()> {
+        if self.vision.is_none() {
+            self.vision = Some(crate::vision::Vision::load(&self.ops, &self.root).context("load the vision encoder")?);
+        }
+        if self.vae_enc.is_none() {
+            self.vae_enc = Some(crate::vae::Encoder::load(&self.ops, &self.root.join("vae")).context("load the VAE encoder")?);
+        }
+        Ok(())
+    }
+
+    /// Token ids of the image-conditioned template with each image's placeholder expanded to
+    /// `counts[i]` tokens, the number of system tokens to drop, each image's first placeholder
+    /// index, and every token's (t, h, w) rotary position (`grids[i]`: merged rows, cols).
+    pub fn edit_ids(&self, prompt: &str, grids: &[(usize, usize)]) -> Result<(Vec<u32>, usize, Vec<usize>, Vec<[i64; 3]>)> {
+        let tok = &self.te.as_ref().context("text encoder not loaded")?.tok;
+        let pad = tok.token_id(IMAGE_PAD).context("tokenizer has no image placeholder")?;
+        let prompt = if prompt.is_empty() { " " } else { prompt };
+        let drop = tok.encode(SYS).len();
+        let mut head = format!("{SYS}{USER}");
+        for i in 0..grids.len() {
+            head += &format!("{}<image{}><|vision_start|>{IMAGE_PAD}<|vision_end|>", if i > 0 { " " } else { "" }, i + 1);
+        }
+        let (mut ids, mut starts, mut pos) = (vec![], vec![], vec![]);
+        let mut p = 0i64;
+        let mut img = 0;
+        for id in tok.encode(&head) {
+            if id == pad {
+                let (rows, cols) = grids[img];
+                starts.push(ids.len());
+                for r in 0..rows {
+                    for c in 0..cols {
+                        ids.push(pad);
+                        pos.push([p, p + r as i64, p + c as i64]);
+                    }
+                }
+                p += rows.max(cols) as i64;
+                img += 1;
+            } else {
+                ids.push(id);
+                pos.push([p; 3]);
+                p += 1;
+            }
+        }
+        if img != grids.len() {
+            bail!("template has {img} image placeholders for {} images", grids.len());
+        }
+        let mut text = tok.encode(prompt);
+        text.truncate(MAX_PROMPT);
+        text.extend(tok.encode(SUFFIX));
+        for id in text {
+            ids.push(id);
+            pos.push([p; 3]);
+            p += 1;
+        }
+        Ok((ids, drop, starts, pos))
+    }
+
+    /// Prompt and condition images (already resized to multiples of 32) → encoder features.
+    pub fn encode_edit(&mut self, prompt: &str, conds: &[crate::image::Rgba]) -> Result<EditText> {
+        self.load_te()?;
+        self.load_edit()?;
+        let vis = self.vision.as_ref().unwrap();
+        let feats = conds.iter().map(|c| vis.encode(&self.ops, &crate::image::over_white(c), c.h, c.w)).collect::<Result<Vec<_>>>()?;
+        let grids: Vec<_> = feats.iter().map(|f| f.grid).collect();
+        let (ids, drop, starts, pos) = self.edit_ids(prompt, &grids)?;
+        let mm = crate::krea2::Multimodal { pos, spans: starts.iter().copied().zip(&feats).collect() };
+        let (enc, lt) = self.te.as_ref().unwrap().encode_mm(&self.ops, &ids, drop, Some(&mm))?;
+        Ok(EditText { enc, lt, slots: starts.iter().zip(&feats).map(|(&s, f)| (s - drop, f.n)).collect() })
+    }
+
+    /// Condition images → packed normalized VAE latents [(h/16)·(w/16), 64] with their grids.
+    pub fn encode_conds(&mut self, conds: &[crate::image::Rgba]) -> Result<Vec<(Vec<f32>, usize, usize)>> {
+        self.load_edit()?;
+        let e = self.vae_enc.as_ref().unwrap();
+        let s = e.scale();
+        conds.iter().map(|c| Ok((e.encode(&self.ops, &crate::image::to_vae(c), c.h, c.w)?, c.h / s, c.w / s))).collect()
+    }
+
+    /// The prefix runs for an edit: text between the placeholder slots, each slot replaced by
+    /// its image's latent tokens (four per slot).
+    pub fn edit_runs<'a>(t: &EditText, conds: &'a [(Vec<f32>, usize, usize)]) -> Result<Vec<Run<'a>>> {
+        let mut runs = vec![];
+        let mut row = 0;
+        for (&(start, n), (tok, gh, gw)) in t.slots.iter().zip(conds) {
+            if gh * gw != 4 * n {
+                bail!("image slot of {n} tokens for a {gh}x{gw} latent");
+            }
+            if start > row {
+                runs.push(Run::Text(row, start - row));
+            }
+            runs.push(Run::Image(tok, *gh, *gw));
+            row = start + n;
+        }
+        if row < t.lt {
+            runs.push(Run::Text(row, t.lt - row));
+        }
+        Ok(runs)
+    }
+
     /// Prompt → encoder features, bf16 [lt, 4096].
     pub fn encode_text(&mut self, prompt: &str) -> Result<(Buf, usize)> {
         self.load_te()?;
@@ -410,18 +529,58 @@ impl QwenImage {
     /// Run the text rows through every block once (t = 0 modulation, causal attention) and
     /// keep each layer's keys and values.
     pub fn prefix(&mut self, enc: &Buf, lt: usize) -> Result<Prefix> {
+        self.prefix_runs(enc, lt, &[Run::Text(0, lt)])
+    }
+
+    /// The joint prefix — text rows of `enc` and condition-image latents, in `runs` order —
+    /// through every block once at t = 0, keeping each layer's keys and values. Attention is
+    /// block-causal: causal over the sequence, bidirectional inside each image.
+    pub fn prefix_runs(&mut self, enc: &Buf, lt: usize, runs: &[Run]) -> Result<Prefix> {
         self.load_transformer(&mut |_, _| {})?;
         let tr = self.tr.as_ref().unwrap();
         let ops = &self.ops;
         let g = &ops.gpu;
+        // layout: segments (start, end, is_text) and rotary positions. Text advances one
+        // position per token on all axes; an image freezes the frame at the current position,
+        // centres its grid, then advances by its longer side.
+        let (mut segs, mut pos, mut p, mut l) = (vec![], vec![], 0usize, 0usize);
+        for r in runs {
+            match *r {
+                Run::Text(row, n) => {
+                    if row + n > lt {
+                        bail!("text run {row}+{n} past {lt} rows");
+                    }
+                    segs.push((l, l + n, true));
+                    pos.extend((p..p + n).map(|t| [t as i64; 3]));
+                    p += n;
+                    l += n;
+                }
+                Run::Image(tok, gh, gw) => {
+                    if tok.len() != gh * gw * Z {
+                        bail!("condition latent: {} values for {gh}x{gw}", tok.len());
+                    }
+                    segs.push((l, l + gh * gw, false));
+                    pos.extend(image_positions(p, gh, gw));
+                    p += gh.max(gw);
+                    l += gh * gw;
+                }
+            }
+        }
         let t0 = &tr.time(ops, &[0.0])?[0];
         let mods = g.upload(&kernel_mod(&t0.0));
-        let (c, s) = rope(&text_positions(lt));
+        let (c, s) = rope(&pos);
         let (cb, sb) = (g.upload(&c), g.upload(&s));
-        let sc = Scratch::new(ops, lt, lt, tr.int8);
-        let x = g.buffer(lt * D * 4);
+        let sc = Scratch::new(ops, l.max(lt), l, tr.int8);
+        let x = g.buffer(l * D * 4);
         let xm = M::f32(&x, D);
         let (n1, t1, t1f) = (g.buffer(lt * CTX * 2), g.buffer(lt * D * 2), g.buffer(lt * D * 4));
+        let conds: Vec<Buf> = runs
+            .iter()
+            .filter_map(|r| match r {
+                Run::Image(tok, _, _) => Some(g.upload(&tok.iter().map(|&v| f32_to_bf16(v)).collect::<Vec<u16>>())),
+                _ => None,
+            })
+            .collect();
         g.begin();
         // txt_in: zero-centred RMSNorm → Linear → GELU(tanh) → Linear (bf16 like the pipeline)
         ops.rmsnorm(M::bf16(enc, CTX), &tr.txt_norm, M::bf16(&n1, CTX), lt, CTX, EPS, true, None);
@@ -429,16 +588,30 @@ impl QwenImage {
         ops.copy(M::bf16(&t1, D), M::f32(&t1f, D), lt, D); // bf16-rounded like the pipeline
         ops.bias_act(M::f32(&t1f, D), None, M::bf16(&t1, D), lt, D, Act::GeluTanh);
         ops.gemm(M::bf16(&t1, D), M::bf16(&tr.txt_out, D), M::bf16(&sc.y, D), lt, D, D);
-        ops.copy(M::bf16(&sc.y, D), xm, lt, D);
-        prep(ops, &x, lt, &mods, &sc);
+        let mut ci = 0;
+        for (r, &(start, _, _)) in runs.iter().zip(&segs) {
+            if let Run::Text(row, n) = *r {
+                ops.copy(M::bf16(&sc.y, D).row(row), xm.row(start), n, D);
+            }
+        }
+        for (r, &(start, _, _)) in runs.iter().zip(&segs) {
+            if let Run::Image(_, gh, gw) = *r {
+                // sc.y is free again: the serial encoder has run the text copies above
+                let m = gh * gw;
+                ops.gemm(M::bf16(&conds[ci], Z), M::bf16(&tr.img_in, Z), M::bf16(&sc.y, D), m, D, Z);
+                ops.copy(M::bf16(&sc.y, D), xm.row(start), m, D);
+                ci += 1;
+            }
+        }
+        prep(ops, &x, l, &mods, &sc);
         let mut kv = vec![];
         for (li, b) in tr.blocks.iter().enumerate() {
-            let cache = g.buffer(lt * 2 * D * 2);
-            block(ops, b, &x, lt, 0, &mods, (&cb, &sb), &sc, None, Some(&cache), li + 1 == LAYERS, Tail::Next);
+            let cache = g.buffer(l * 2 * D * 2);
+            block(ops, b, &x, l, 0, &mods, (&cb, &sb), &sc, None, Some(&cache), &segs, li + 1 == LAYERS, Tail::Next);
             kv.push(cache);
         }
         g.finish()?;
-        Ok(Prefix { kv, lt })
+        Ok(Prefix { kv, lt: l, frame: p })
     }
 
     /// Prompt → PNG at `out`.
@@ -448,16 +621,55 @@ impl QwenImage {
         self.load_te()?;
         r.load += t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let (enc, lt) = self.encode_text(&gen.prompt)?;
+        let mut gen_sized;
+        let gen = if gen.images.is_empty() {
+            gen
+        } else {
+            gen_sized = Gen { images: vec![], latents: gen.latents.clone(), prompt: gen.prompt.clone(), ..*gen };
+            let res = if gen.cond_res == 0 { COND_RES } else { gen.cond_res };
+            let conds = gen.images.iter().map(|p| crate::image::load(p)).collect::<Result<Vec<_>>>()?;
+            let conds: Vec<_> = conds
+                .iter()
+                .map(|c| {
+                    let (w, h) = crate::image::dimensions((res * res) as f64, c.w as f64 / c.h as f64);
+                    crate::image::resize(c, w, h)
+                })
+                .collect();
+            if gen.width == 0 || gen.height == 0 {
+                let last = conds.last().unwrap();
+                let (w, h) = crate::image::dimensions((res * res) as f64, last.w as f64 / last.h as f64);
+                (gen_sized.width, gen_sized.height) = (w, h);
+            }
+            gen_sized.width = gen_sized.width / 32 * 32;
+            gen_sized.height = gen_sized.height / 32 * 32;
+            self.edit = Some((self.encode_edit(&gen.prompt, &conds)?, self.encode_conds(&conds)?));
+            &gen_sized
+        };
+        (r.width, r.height) = (gen.width, gen.height);
+        let (enc, lt) = match &self.edit {
+            Some(_) => (None, 0),
+            None => {
+                let (e, l) = self.encode_text(&gen.prompt)?;
+                (Some(e), l)
+            }
+        };
         r.text += t.elapsed().as_secs_f64();
         if self.low_memory {
             self.te = None;
+            self.vision = None;
+            self.vae_enc = None;
         }
         let t = Instant::now();
         self.load_transformer(&mut |_, _| {})?;
         r.load += t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let pre = self.prefix(&enc, lt)?;
+        let pre = match self.edit.take() {
+            Some((et, conds)) => {
+                let runs = Self::edit_runs(&et, &conds)?;
+                self.prefix_runs(&et.enc, et.lt, &runs)?
+            }
+            None => self.prefix(enc.as_ref().unwrap(), lt)?,
+        };
         r.text += t.elapsed().as_secs_f64();
         let t = Instant::now();
         let (x, ms) = self.denoise(gen, &pre, &mut |s, n, _, _| on_step(s, n))?;
@@ -500,7 +712,7 @@ impl QwenImage {
         }
         let sig = sigmas(gen.steps, n);
         let times = tr.time(ops, &sig[..gen.steps])?;
-        let (c, s) = rope(&image_positions(lt, gh, gw));
+        let (c, s) = rope(&image_positions(pre.frame, gh, gw));
         let (cb, sb) = (g.upload(&c), g.upload(&s));
         let sc = Scratch::new(ops, n, lt + n, tr.int8);
         let h = g.buffer(n * D * 4);
@@ -530,7 +742,7 @@ impl QwenImage {
             prep(ops, &h, n, &mods, &sc);
             for (li, b) in tr.blocks.iter().enumerate() {
                 let tail = if li + 1 == LAYERS { Tail::Final(Arg(&oscale, 0), &nimg) } else { Tail::Next };
-                block(ops, b, &h, n, lt, &mods, (&cb, &sb), &sc, Some(&pre.kv[li]), None, false, tail);
+                block(ops, b, &h, n, lt, &mods, (&cb, &sb), &sc, Some(&pre.kv[li]), None, &[], false, tail);
             }
             ops.gemm(M::bf16(&nimg, D), M::bf16(&tr.proj_out, D), M::f32(&out, Z), n, Z, D);
             g.finish()?;
@@ -562,11 +774,12 @@ fn prep(ops: &Ops, x: &Buf, l: usize, mods: &Buf, s: &Scratch) {
 /// One block over `l` query rows of the f32 stream `x`, whose normalized input is already in
 /// the scratch (from [`prep`] or the previous block's tail).
 ///
-/// - Prefix pass (`store`): `lp` = 0, causal self-attention; the rows' K/V go to `store`.
+/// - Prefix pass (`store`): `lp` = 0, block-causal self-attention over `segs`; the rows' K/V
+///   go to `store`.
 /// - Image pass (`cached`): the prompt's `lp` cached K/V rows sit in front of the image rows'
 ///   own, and the image attends to all of them without a mask.
 #[allow(clippy::too_many_arguments)]
-fn block(ops: &Ops, b: &Blk, x: &Buf, l: usize, lp: usize, mods: &Buf, rope: (&Buf, &Buf), s: &Scratch, cached: Option<&Buf>, store: Option<&Buf>, last: bool, tail: Tail) {
+fn block(ops: &Ops, b: &Blk, x: &Buf, l: usize, lp: usize, mods: &Buf, rope: (&Buf, &Buf), s: &Scratch, cached: Option<&Buf>, store: Option<&Buf>, segs: &[(usize, usize, bool)], last: bool, tail: Tail) {
     let xm = M::f32(x, D);
     let m = |i: usize| Arg(mods, i * D * 4);
     let qkv = M::bf16(&s.qkv, 3 * D);
@@ -582,7 +795,14 @@ fn block(ops: &Ops, b: &Blk, x: &Buf, l: usize, lp: usize, mods: &Buf, rope: (&B
             return; // the text rows' output after the last block is never read
         }
     }
-    ops.attn(q, qkv.col(D), qkv.col(2 * D), M::bf16(&s.a, D), None, l, lp + l, H, H, Batch { causal: store.is_some(), ..Default::default() });
+    if store.is_some() {
+        // prefix: each segment sees everything before it and itself, causally within text
+        for &(a, e, text) in segs {
+            ops.attn(q.row(a), qkv.col(D), qkv.col(2 * D), M::bf16(&s.a, D).row(a), None, e - a, e, H, H, Batch { causal: text, qoff: a, ..Default::default() });
+        }
+    } else {
+        ops.attn(q, qkv.col(D), qkv.col(2 * D), M::bf16(&s.a, D), None, l, lp + l, H, H, Batch::default());
+    }
     linear_q(ops, M::bf16(&s.a, D), &b.out, M::bf16(&s.y, D), l, D, D, &s.xq, &s.sx);
     let (o, sx) = s.dst(D);
     ops.res_ln(xm, Some((M::bf16(&s.y, D), m(1))), m(2), o, sx, l, D, EPS);

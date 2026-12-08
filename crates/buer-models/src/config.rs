@@ -199,8 +199,8 @@ impl ModelsConfig {
                     name: "qwen-image".into(),
                     kind: "image".into(),
                     enabled: qwen_image_weights().is_some(),
-                    note: Some("Qwen-Image 2.1 on Buer's own Metal engine (buer-image): 40 steps, text keys and values cached once per prompt, DiT in int8; about 70 s for 1024x1024 on an M5 Pro once loaded (36 GB resident, 45 GB peak). Weights: hf download Qwen/Qwen-Image-2.1 (33 GB).".into()),
-                    policy: Policy { cost_mb: 42_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
+                    note: Some("Qwen-Image 2.1 on Buer's own Metal engine (buer-image): 40 steps, text keys and values cached once per prompt, DiT in int8; about 70 s for 1024x1024 on an M5 Pro once loaded (36 GB resident, 45 GB peak). Also edits images (pass images): about 2 minutes at 1024x1024, 47 GB peak with two images. Weights: hf download Qwen/Qwen-Image-2.1 (33 GB).".into()),
+                    policy: Policy { cost_mb: 46_000, priority: 0, idle_secs: 600, pinned: false, transient: false },
                     backend: BackendConfig::Server {
                         cmd: vec![sibling_bin("buer-image"), "serve".into(), "--model".into(), "qwen-image".into(), "--port".into(), "7862".into(), "--int8".into()],
                         health_url: "http://127.0.0.1:7862/health".into(),

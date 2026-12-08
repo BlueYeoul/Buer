@@ -229,6 +229,13 @@ pub struct TeSpec {
 
 pub const KREA_TE: TeSpec = TeSpec { d: TD, ff: TE_FF, prefix: "language_model", tokenizer: "tokenizer/tokenizer.json", taps: &TAPS, bf16_stream: false };
 
+/// Images inside a token sequence: per-token (t, h, w) rotary positions, and for each image
+/// the index of its first placeholder token with its vision features.
+pub struct Multimodal<'a> {
+    pub pos: Vec<[i64; 3]>,
+    pub spans: Vec<(usize, &'a crate::vision::Features)>,
+}
+
 pub struct TextEncoder {
     st: SafeTensors,
     layers: Vec<TeLayer>,
@@ -285,6 +292,13 @@ impl TextEncoder {
     /// Hidden states at the spec's taps for tokens `drop..`: bf16 [(l - drop) * ntaps, d],
     /// row t*ntaps + tap.
     pub fn encode_drop(&self, ops: &Ops, ids: &[u32], drop: usize) -> Result<(Buf, usize)> {
+        self.encode_mm(ops, ids, drop, None)
+    }
+
+    /// [`Self::encode_drop`] with images (Qwen3-VL): each span's rows take the vision tower's
+    /// merged tokens, rotary positions are the interleaved 3D (t, h, w) ones, and the DeepStack
+    /// features are added to the image rows after the first layers.
+    pub fn encode_mm(&self, ops: &Ops, ids: &[u32], drop: usize, mm: Option<&Multimodal>) -> Result<(Buf, usize)> {
         let g = &ops.gpu;
         let (td, ff, taps_at) = (self.spec.d, self.spec.ff, self.spec.taps);
         let ntaps = taps_at.len();
@@ -307,12 +321,25 @@ impl TextEncoder {
                 }
             }
         }
-        // rotary: text positions are equal on all three mRoPE axes, so this is plain RoPE (halves).
+        // rotary: text positions are equal on all three mRoPE axes, so without images this is
+        // plain RoPE (halves). Interleaved mRoPE (sections 24/20/20): pair j < 60 reads the h
+        // axis when j % 3 == 1 and the w axis when j % 3 == 2; every other pair reads t.
+        if let Some(m) = mm {
+            if m.pos.len() != l {
+                bail!("{} positions for {l} tokens", m.pos.len());
+            }
+        }
         let mut cs = vec![0f32; l * 64];
         let mut sn = vec![0f32; l * 64];
         for t in 0..l {
             for j in 0..64 {
-                let f = (t as f64) * TE_THETA.powf(-(2.0 * j as f64) / 128.0);
+                let axis = if j < 60 { [0, 1, 2][j % 3] } else { 0 };
+                let p = mm.map(|m| m.pos[t][axis]).unwrap_or(t as i64);
+                // f32 angles like the reference with images; the verified text-only path keeps f64
+                let f = match mm {
+                    Some(_) => (p as f32 * (1.0 / TE_THETA.powf((2 * j) as f64 / 128.0)) as f32) as f64,
+                    None => (p as f64) * TE_THETA.powf(-(2.0 * j as f64) / 128.0),
+                };
                 cs[t * 64 + j] = f.cos() as f32;
                 sn[t * 64 + j] = f.sin() as f32;
             }
@@ -328,6 +355,12 @@ impl TextEncoder {
         let xm = M::f32(&x, td);
         let round = self.spec.bf16_stream;
         g.begin();
+        for (start, f) in mm.map(|m| m.spans.as_slice()).unwrap_or(&[]) {
+            if start + f.n > l || f.deep.len() > self.layers.len() {
+                bail!("image span {start}+{} does not fit {l} tokens", f.n);
+            }
+            ops.copy(M::bf16(&f.embeds, td), xm.row(*start), f.n, td);
+        }
         if let Some(k) = taps_at.iter().position(|&t| t == 0) {
             ops.copy(xm.row(drop), M::bf16(&taps, ntaps * td).col(k * td), lt, td);
         }
@@ -351,6 +384,13 @@ impl TextEncoder {
             if round {
                 ops.copy(xm, M::bf16(&n, td), l, td);
                 ops.copy(M::bf16(&n, td), xm, l, td);
+            }
+            for (start, f) in mm.map(|m| m.spans.as_slice()).unwrap_or(&[]) {
+                if let Some(d) = f.deep.get(i) {
+                    ops.residual(xm.row(*start), M::bf16(d, td), None, f.n, td);
+                    ops.copy(xm.row(*start), M::bf16(&n, td), f.n, td);
+                    ops.copy(M::bf16(&n, td), xm.row(*start), f.n, td);
+                }
             }
             if let Some(k) = taps_at.iter().position(|&t| t == i + 1) {
                 ops.copy(xm.row(drop), M::bf16(&taps, ntaps * td).col(k * td), lt, td);
@@ -432,7 +472,7 @@ impl Transformer {
         g.begin();
         ops.copy(M::bf16(taps, TD), M::f32(&x, TD), rows, TD);
         for b in &self.fusion_lw {
-            run_block(ops, b, &x, rows, None, None, Batch { n: lt, q: NTAPS, kv: NTAPS, o: NTAPS, causal: false }, &s);
+            run_block(ops, b, &x, rows, None, None, Batch { n: lt, q: NTAPS, kv: NTAPS, o: NTAPS, ..Default::default() }, &s);
         }
         g.finish()?;
         dump("lw1", &x.slice::<f32>()[..rows * TD]);
@@ -584,6 +624,9 @@ pub struct Report {
     pub steps_ms: Vec<f64>,
     pub decode: f64,
     pub seed: u64,
+    /// The output size, when the engine chose it (edits sized from the condition image).
+    pub width: usize,
+    pub height: usize,
 }
 
 pub struct Gen {
@@ -594,6 +637,11 @@ pub struct Gen {
     pub seed: u64,
     /// Packed initial latents [N, 64] (for comparisons); otherwise drawn from `seed`.
     pub latents: Option<Vec<f32>>,
+    /// Condition images (Qwen-Image 2.1 editing). With images, a width or height of 0 takes
+    /// the size from the last image's aspect ratio.
+    pub images: Vec<PathBuf>,
+    /// Side of the area condition images are resized to (0: 1024, the pipeline default).
+    pub cond_res: usize,
 }
 
 pub struct Timing {
@@ -637,6 +685,9 @@ impl Krea2 {
 
     /// Prompt → PNG at `out`.
     pub fn generate(&mut self, g: &Gen, out: &Path, on_step: &mut dyn FnMut(usize, usize)) -> Result<Report> {
+        if !g.images.is_empty() {
+            bail!("Krea 2 Turbo cannot edit images; use qwen-image");
+        }
         let mut r = Report { seed: g.seed, ..Default::default() };
         let t = Instant::now();
         if self.te.is_none() {

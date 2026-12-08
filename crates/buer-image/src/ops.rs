@@ -73,6 +73,7 @@ struct AttnArgs {
     bq: u32,
     bk: u32,
     bo: u32,
+    qoff: u32,
 }
 
 #[repr(C)]
@@ -133,6 +134,16 @@ struct BiasArgs {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct RopeHalfArgs {
+    l: u32,
+    ld: u32,
+    heads: u32,
+    stride: u32,
+    half: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct CopyArgs {
     l: u32,
     d: u32,
@@ -145,6 +156,8 @@ pub enum Act {
     None = 0,
     GeluTanh = 1,
     Silu = 2,
+    /// Exact (erf) GELU.
+    Gelu = 3,
 }
 
 /// Grouped-query attention batch layout: `batch` independent sequences at fixed strides (elements).
@@ -156,6 +169,10 @@ pub struct Batch {
     pub q: usize,
     pub kv: usize,
     pub o: usize,
+    /// Causal: query row i sits at key position `qoff + i` (sees keys 0..=qoff+i).
+    pub qoff: usize,
+    /// Softmax scale; 0 means 1/√128.
+    pub scale: f32,
 }
 
 #[repr(C)]
@@ -234,12 +251,13 @@ impl Ops {
             ldv: v.ld as u32,
             ldo: o.ld as u32,
             ldg: g.ld as u32,
-            scale: 1.0 / (128f32).sqrt(),
+            scale: if batch.scale > 0.0 { batch.scale } else { 1.0 / (128f32).sqrt() },
             gate: gate.is_some() as u32,
             causal: batch.causal as u32,
             bq: batch.q as u32,
             bk: batch.kv as u32,
             bo: batch.o as u32,
+            qoff: batch.qoff as u32,
         };
         let nb = batch.n.max(1) as u32;
         self.gpu.dispatch(p, &[q.arg(), k.arg(), v.arg(), o.arg(), g.arg()], bytes_of(&a), 5, [(lq as u32).div_ceil(32), h as u32, nb], [128, 1, 1], 0);
@@ -268,6 +286,24 @@ impl Ops {
         let tg = 1024.min(d.div_ceil(32) * 32) as u32;
         self.gpu.dispatch(p, &[x.arg(), x.arg(), y.arg(), s, s], bytes_of(&a), 5, [rows as u32, 1, 1], [tg, 1, 1], 0);
     }
+    /// y (bf16) = LayerNorm(x) · w + b (w, b f32 vectors of d).
+    pub fn layernorm_affine(&self, x: M, w: &Buf, b: &Buf, y: M, rows: usize, d: usize, eps: f32) {
+        let name = if x.esize == 4 { "rmsnorm_f32" } else { "rmsnorm_bf16" };
+        let p = self.gpu.pipe(name).unwrap();
+        let a = NormArgs { d: d as u32, ldx: x.ld as u32, ldy: y.ld as u32, eps, wplus: 0, modulate: 0, layer: 2 };
+        let tg = 1024.min(d.div_ceil(32) * 32) as u32;
+        self.gpu.dispatch(p, &[x.arg(), Arg(w, 0), y.arg(), Arg(b, 0), Arg(b, 0)], bytes_of(&a), 5, [rows as u32, 1, 1], [tg, 1, 1], 0);
+    }
+
+    /// In place: rotate_half RoPE over the first 2·half dims of `heads` heads spaced `stride`
+    /// apart in each of `l` rows of x (bf16), with angle tables [l, half].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_half(&self, x: M, cos: &Buf, sin: &Buf, l: usize, heads: usize, stride: usize, half: usize) {
+        let p = self.gpu.pipe("rope_half").unwrap();
+        let a = RopeHalfArgs { l: l as u32, ld: x.ld as u32, heads: heads as u32, stride: stride as u32, half: half as u32 };
+        self.gpu.dispatch(p, &[x.arg(), Arg(cos, 0), Arg(sin, 0)], bytes_of(&a), 3, [(half as u32).div_ceil(64), heads as u32, l as u32], [64, 1, 1], 0);
+    }
+
     /// Fused: x (f32) [+= gate · y (bf16)], then out = LayerNorm(x) · (1 + scale) as bf16, or
     /// as int8 with per-row scales in `sx` when `out` is an int8 view. Rows of up to 8192.
     #[allow(clippy::too_many_arguments)]

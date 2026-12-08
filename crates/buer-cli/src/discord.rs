@@ -239,7 +239,8 @@ fn image_prompt_message(args: &str) -> Option<String> {
         let t: String = t.chars().take(1500).collect();
         t.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")
     };
-    let mut head = "🎨 이 프롬프트로 그릴게요".to_string();
+    let editing = v["images"].as_array().is_some_and(|l| !l.is_empty());
+    let mut head = if editing { "🖌️ 이 프롬프트로 고칠게요".to_string() } else { "🎨 이 프롬프트로 그릴게요".to_string() };
     let mut meta = vec![];
     if let Some(m) = v["model"].as_str() {
         meta.push(format!("**{m}**"));
@@ -654,11 +655,19 @@ impl Bot {
         }
         let mut continuing = false;
         while let Ok(mut job) = rx.recv() {
-            // Messages that piled up are one turn.
-            while let Ok(more) = rx.try_recv() {
-                job.merge(more);
+            // Messages that piled up are one turn. Taking them and marking the turn busy happen
+            // under the lock `on_message` holds while it queues a message and checks `busy`, so a
+            // message that is part of this turn never stops it.
+            {
+                let _workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                while let Ok(more) = rx.try_recv() {
+                    job.merge(more);
+                }
+                stop.store(false, Ordering::SeqCst);
+                busy.store(true, Ordering::SeqCst);
             }
             if matches!(job.text.as_str(), "/new" | "!new" | "/reset" | "!reset") {
+                busy.store(false, Ordering::SeqCst);
                 agent = new_agent(&self);
                 continuing = false;
                 let _ = std::fs::remove_file(&session_file);
@@ -668,8 +677,6 @@ impl Bot {
             if continuing {
                 job.text = format!("{MORE}\n\n{}", job.text);
             }
-            stop.store(false, Ordering::SeqCst);
-            busy.store(true, Ordering::SeqCst);
             let done = Arc::new(AtomicBool::new(false));
             let typing = {
                 let (rest, ch, done) = (self.rest.clone(), channel.to_string(), done.clone());
@@ -717,7 +724,8 @@ impl Bot {
         }
     }
 
-    /// The user turn: text plus images, and transcripts of audio attachments.
+    /// The user turn: text plus images (also saved, with their paths in the text), and
+    /// transcripts of audio attachments.
     fn prepare(&self, job: &Job) -> (Message, bool) {
         let mut text = job.text.clone();
         let mut images = vec![];
@@ -730,7 +738,15 @@ impl Bot {
             let size = a["size"].as_u64().unwrap_or(0);
             if ctype.starts_with("image/") && size <= 8 * 1024 * 1024 {
                 match self.rest.download(url, 8 * 1024 * 1024) {
-                    Ok(b) => images.push(format!("data:{};base64,{}", ctype.split(';').next().unwrap_or("image/png"), base64::engine::general_purpose::STANDARD.encode(b))),
+                    Ok(b) => {
+                        // Also on disk, so the agent can edit it (generate_image `images`).
+                        let dest = self.cfg.workspace.join("discord").join(format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), safe_name(name)));
+                        let _ = std::fs::create_dir_all(dest.parent().unwrap());
+                        if std::fs::write(&dest, &b).is_ok() {
+                            text.push_str(&format!("\n[image {name} saved to {}]", dest.display()));
+                        }
+                        images.push(format!("data:{};base64,{}", ctype.split(';').next().unwrap_or("image/png"), base64::engine::general_purpose::STANDARD.encode(b)));
+                    }
                     Err(e) => text.push_str(&format!("\n[attachment {name} could not be downloaded: {e}]")),
                 }
             } else if ctype.starts_with("audio/") || name.ends_with(".ogg") || name.ends_with(".wav") {
@@ -745,8 +761,7 @@ impl Bot {
                 // Other files land in the workspace for the agent to read.
                 match self.rest.download(url, MAX_UPLOAD) {
                     Ok(b) => {
-                        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || ".-_ ".contains(c) { c } else { '_' }).collect();
-                        let dest = self.cfg.workspace.join("discord").join(safe);
+                        let dest = self.cfg.workspace.join("discord").join(safe_name(name));
                         let _ = std::fs::create_dir_all(dest.parent().unwrap());
                         match std::fs::write(&dest, b) {
                             Ok(()) => text.push_str(&format!("\n[attached file saved to {}]", dest.display())),
@@ -875,6 +890,11 @@ pub fn notify(cfg: &Config, title: &str, text: &str) -> Result<()> {
     Rest::new(&token).send(ch, &format!("**{title}**\n{text}"))
 }
 
+/// A file name safe to write: letters, digits and `.-_ `; anything else becomes `_`.
+fn safe_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || ".-_ ".contains(c) { c } else { '_' }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +921,8 @@ mod tests {
         assert_eq!(m, "🎨 이 프롬프트로 그릴게요 (**qwen-image** · 1024×768)\n> a fox in snow\n> at night\n제외:\n> blur");
         assert_eq!(image_prompt_message(r#"{"prompt":"cat"}"#).unwrap(), "🎨 이 프롬프트로 그릴게요\n> cat");
         assert!(image_prompt_message(r#"{"prompt":" "}"#).is_none());
+        let m = image_prompt_message(r#"{"prompt":"make it night","images":["/tmp/a.png"]}"#).unwrap();
+        assert_eq!(m, "🖌️ 이 프롬프트로 고칠게요\n> make it night");
     }
 
     #[test]

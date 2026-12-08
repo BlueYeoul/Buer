@@ -209,7 +209,8 @@ a `generate_image` tool.
 - **Commands:** `{prompt} {negative} {out} {width} {height} {steps} {seed}` in the
   arguments are filled in for each job.
 - **Servers:** Buer posts
-  `{prompt, negative_prompt, width, height, steps, seed, out}` to `{endpoint}/generate`.
+  `{prompt, negative_prompt, width, height, steps, seed, out}` to `{endpoint}/generate`,
+  plus `images` (paths) for an edit; the size is then left out unless asked for.
   The server answers with `{"path": …}` or `{"image": base64 PNG}`.
 - **Progress:** while a job runs, modeld polls `{endpoint}/progress` if the server has one
   (`buer-image` does: phase, step/steps, elapsed, eta). `buer models image` shows it on one
@@ -311,6 +312,52 @@ buer-image serve --model krea2|qwen-image --port N [--int8]                   # 
 - **Memory:** 36 GB resident in `serve` (text encoder 14, DiT 21, VAE 0.6), 45 GB peak
   during a 1024² image. Command buffers are created inside autorelease pools, so the
   server does not grow across requests.
+
+### Editing images (Qwen-Image 2.1)
+
+Qwen-Image 2.1 also edits: give it one or more images and say what to change.
+
+```bash
+buer models image "make it a snowy winter night" --image lighthouse.png
+buer-image qwen-image --image lighthouse.png --prompt "…" --int8 --out snow.png
+```
+
+The agent's `generate_image` takes `images` (file paths). On Discord, images you send are
+saved under `workspace/discord/`, so "이 사진 밤으로 바꿔줘" ("make this photo night")
+edits the photo. The agent can also edit an image it made earlier, by its path.
+
+- **What the pipeline does:**
+  - Each condition image is resized to an area of 1024² at its own aspect ratio, sides in
+    multiples of 32, with PIL's Lanczos filter (our resampler matches PIL's byte for byte).
+  - The text encoder's vision tower (a 27-block ViT) turns the image into one token per
+    32×32 pixels. Those tokens take the image placeholders in the prompt, which uses 3D
+    (t, h, w) interleaved RoPE. The ViT's DeepStack features are added to the language
+    model's first three layers.
+  - The VAE encoder turns the same image into latent tokens, one per 16×16 pixels (four
+    per placeholder).
+  - The DiT sees one sequence: text, then the condition image's latents, then the rest of
+    the prompt, then the target image. Attention is block-causal: causal overall,
+    bidirectional inside each image.
+  - The output takes the last image's aspect ratio unless a size is given.
+- **Caching:** everything before the target (prompt and condition latents) is computed
+  once, at t = 0, and its keys and values are cached. Each step runs only the target
+  tokens. The prefix runs segment by segment through the attention kernel's query offset.
+- **Vision tower:** its heads are 72 wide. The qkv and output projections are laid out
+  with each head zero-padded to 128 at load, so the same attention kernel runs it.
+- **Checked against diffusers** (512², 4 steps, same latents):
+
+  | stage | cos |
+  |---|---|
+  | resize | identical |
+  | DeepStack features | 0.9999 / 0.9993 / 0.9979 |
+  | vision tokens | 0.9976 |
+  | text rows | 0.9992 |
+  | VAE latents | 0.99982 |
+  | first velocity | 0.99995 |
+  | final latents | 0.99995 |
+- **Speed at 1024², 40 steps, `--int8`:** 2.6 s per step, about 2 minutes. Each step
+  attends to the condition image's 4,096 tokens as well. Encoding the image takes about
+  4 s, including loading the vision tower and the VAE encoder on first use.
 
 ## Performance (Apple M5 Pro)
 

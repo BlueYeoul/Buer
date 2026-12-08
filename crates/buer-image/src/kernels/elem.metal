@@ -19,7 +19,7 @@ struct NormArgs {
   float eps;
   uint wplus;   // 1: the weight is zero-centered (1 + w)
   uint mod;     // 1: y = norm(x) * (1 + scale) + shift, with scale/shift f32 vectors of D; 2: scale only
-  uint layer;   // 1: LayerNorm without affine (mean removed, weight ignored)
+  uint layer;   // 1: LayerNorm without affine (mean removed, weight ignored); 2: LayerNorm with weight w and bias `shift`
 };
 
 // y (bf16) = rmsnorm(x) [* (1+scale) + shift]. x is f32 (the residual stream) or bf16.
@@ -40,9 +40,10 @@ kernel void rmsnorm(device const TX* x [[buffer(0)]], device const float* w [[bu
   float r = rsqrt(block_sum(ss, red, tid, nt) / a.D + a.eps);
   device bfloat* yr = y + (ulong)row * a.ldy;
   for (uint i = tid; i < a.D; i += nt) {
-    float wv = a.layer ? 1.0f : (a.wplus ? w[i] + 1.0f : w[i]);
+    float wv = a.layer == 1 ? 1.0f : (a.wplus ? w[i] + 1.0f : w[i]);
     float v = (float(xr[i]) - mu) * r * wv;
-    if (a.mod == 1) v = float(bfloat(v)) * (1.0f + scale[i]) + shift[i];
+    if (a.layer == 2) v += shift[i];
+    else if (a.mod == 1) v = float(bfloat(v)) * (1.0f + scale[i]) + shift[i];
     else if (a.mod == 2) v = float(bfloat(v)) * (1.0f + scale[i]);
     yr[i] = bfloat(v);
   }
@@ -125,11 +126,18 @@ kernel void gated_residual(device float* x [[buffer(0)]], device const TY* y [[b
 template [[host_name("gated_residual_bf16")]] kernel void gated_residual<bfloat>(device float*, device const bfloat*, device const float*, constant ResArgs&, uint2);
 template [[host_name("gated_residual_f32")]] kernel void gated_residual<float>(device float*, device const float*, device const float*, constant ResArgs&, uint2);
 
-// y = act(x + bias): act 0 none, 1 gelu_tanh, 2 silu. x f32 (GEMM output), y bf16 or f32.
+// erf, Abramowitz & Stegun 7.1.26 (|error| < 1.5e-7).
+inline float erf_as(float x) {
+  float s = sign(x), t = 1.0f / (1.0f + 0.3275911f * abs(x));
+  float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-x * x);
+  return s * y;
+}
+// y = act(x + bias): act 0 none, 1 gelu_tanh, 2 silu, 3 gelu (erf). x f32 (GEMM output), y bf16 or f32.
 struct BiasArgs { uint L, D, ldx, ldy; uint act; uint has_bias; };
 inline float act_fn(float v, uint act) {
   if (act == 1) { float u = 0.7978845608028654f * (v + 0.044715f * v * v * v); return 0.5f * v * (1.0f + precise::tanh(u)); }
   if (act == 2) return v / (1.0f + exp(-v));
+  if (act == 3) return 0.5f * v * (1.0f + erf_as(v * 0.7071067811865476f));
   return v;
 }
 template <typename TY>
@@ -259,4 +267,19 @@ kernel void silu_mul_q(device const bfloat* gu [[buffer(0)]], device bfloat* ob 
 #pragma unroll
   for (int j = 0; j < SVPT; ++j) { uint i = tid + j * nt; if (i < a.D) oq[(ulong)row * a.ldo + i] = int8_t(clamp(rint(v[j] * inv), -127.0f, 127.0f)); }
   if (tid == 0) sx[row] = sc;
+}
+
+struct RopeHalfArgs { uint L, ld, heads, stride, nh; };
+
+// In place over `heads` heads (each `stride` elements apart) of a token-major bf16 buffer:
+// rotate_half RoPE on the first 2*nh dims, pairs (j, j + nh), angle table [L, nh].
+kernel void rope_half(device bfloat* x [[buffer(0)]], device const float* cs [[buffer(1)]], device const float* sn [[buffer(2)]],
+                      constant RopeHalfArgs& a [[buffer(3)]], uint3 gid [[thread_position_in_grid]]) {
+  uint j = gid.x, h = gid.y, t = gid.z;
+  if (j >= a.nh || h >= a.heads || t >= a.L) return;
+  device bfloat* p = x + (ulong)t * a.ld + h * a.stride;
+  float c = cs[(ulong)t * a.nh + j], s = sn[(ulong)t * a.nh + j];
+  float x1 = float(p[j]), x2 = float(p[j + a.nh]);
+  p[j] = bfloat(x1 * c - x2 * s);
+  p[j + a.nh] = bfloat(x2 * c + x1 * s);
 }

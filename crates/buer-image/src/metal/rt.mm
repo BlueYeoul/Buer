@@ -119,3 +119,56 @@ int bim_commit_wait(void* ctx, char* err, size_t errlen) {
 double bim_last_gpu_ms(void* ctx) { return ((Ctx*)ctx)->last_gpu_ms; }
 
 }
+
+// ---- image decoding (ImageIO): any format macOS reads → straight-alpha RGBA8, plus the EXIF
+// orientation (1–8) for the caller to apply. Pixels are drawn in the image's own RGB color
+// space when it has one (no color conversion, like PIL), otherwise in sRGB.
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <stdlib.h>
+
+extern "C" int bim_image_load(const char* path, uint8_t** out, uint32_t* w, uint32_t* h, uint32_t* orient, char* err, size_t errlen) {
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (!src) { set_err(err, errlen, @"cannot open the image"); return -1; }
+    *orient = 1;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    if (props) {
+      CFNumberRef o = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+      int v = 1;
+      if (o && CFNumberGetValue(o, kCFNumberIntType, &v) && v >= 1 && v <= 8) *orient = (uint32_t)v;
+      CFRelease(props);
+    }
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+    CFRelease(src);
+    if (!img) { set_err(err, errlen, @"not an image macOS can decode"); return -1; }
+    size_t iw = CGImageGetWidth(img), ih = CGImageGetHeight(img);
+    uint8_t* px = (uint8_t*)calloc(iw * ih * 4, 1);
+    CGColorSpaceRef own = CGImageGetColorSpace(img);
+    bool rgb = own && CGColorSpaceGetModel(own) == kCGColorSpaceModelRGB;
+    CGColorSpaceRef cs = rgb ? CGColorSpaceRetain(own) : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(px, iw, ih, 8, iw * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx && rgb) {
+      CGColorSpaceRelease(cs);
+      cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      ctx = CGBitmapContextCreate(px, iw, ih, 8, iw * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    }
+    CGColorSpaceRelease(cs);
+    if (!ctx) { CGImageRelease(img); free(px); set_err(err, errlen, @"cannot draw the image"); return -1; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, iw, ih), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    for (size_t i = 0; i < iw * ih; ++i) {  // un-premultiply
+      uint8_t* p = px + i * 4;
+      uint32_t a = p[3];
+      if (a != 0 && a != 255)
+        for (int k = 0; k < 3; ++k) p[k] = (uint8_t)(((uint32_t)p[k] * 255 + a / 2) / a > 255 ? 255 : ((uint32_t)p[k] * 255 + a / 2) / a);
+    }
+    *out = px; *w = (uint32_t)iw; *h = (uint32_t)ih;
+    return 0;
+  }
+}
+
+extern "C" void bim_image_free(uint8_t* p) { free(p); }

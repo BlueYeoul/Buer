@@ -24,7 +24,8 @@ pub const HELP: &str = "buer models — keep Buer's models within a memory budge
   buer models serve            run the scheduler (`buer daemon` also runs it)
   buer models preload NAME     load a model now
   buer models unload NAME      free a model now
-  buer models image \"PROMPT\" [--model M] [--out F.png] [--width W --height H --steps N --seed S]
+  buer models image \"PROMPT\" [--image IN.png ...] [--model M] [--out F.png] [--width W --height H --steps N --seed S]
+                               (--image: edit that image with the prompt; Qwen-Image 2.1)
   buer models enable NAME | disable NAME
   buer models manage NAME      let Buer stop and restart a model you started by hand
                                (takes its exact command line from the running process)
@@ -245,6 +246,10 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
             }
             if let Some(o) = arg(args, "--out") {
                 req["out"] = json!(std::path::absolute(o)?);
+            }
+            let images = args.windows(2).filter(|p| p[0] == "--image").map(|p| std::path::absolute(&p[1])).collect::<std::io::Result<Vec<_>>>()?;
+            if !images.is_empty() {
+                req["images"] = json!(images);
             }
             for k in ["width", "height", "steps", "seed"] {
                 if let Some(v) = arg(args, &format!("--{k}")) {

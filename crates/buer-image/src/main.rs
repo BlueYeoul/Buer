@@ -145,7 +145,7 @@ fn krea2_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
             compare(n, &read_f32(&std::path::Path::new(&d).join(format!("{n}.f32")))?, &read_f32(&dir.join(format!("{n}.f32")))?);
         }
     }
-    let g = Gen { prompt: prompt.into(), width: w, height: h, steps: 8, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?) };
+    let g = Gen { prompt: prompt.into(), width: w, height: h, steps: 8, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?), images: vec![], cond_res: 0 };
     let v0 = read_f32(&dir.join("v0.f32"))?;
     let (x, ms) = k.denoise(&g, &txt, lt, &mut |s, _, _, v| if s == 0 { compare("v0", v, &v0) })?;
     compare("latents8", &x, &read_f32(&dir.join("latents8.f32"))?);
@@ -196,7 +196,7 @@ fn qwen_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
     let t = std::time::Instant::now();
     let pre = k.prefix(&enc, lt)?;
     println!("prefix in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-    let g = buer_image::krea2::Gen { prompt: prompt.into(), width: w, height: h, steps, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?) };
+    let g = buer_image::krea2::Gen { prompt: prompt.into(), width: w, height: h, steps, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?), images: vec![], cond_res: 0 };
     let v0 = read_f32(&dir.join("v0.f32"))?;
     let (x, ms) = k.denoise(&g, &pre, &mut |s, _, _, v| if s == 0 { compare("v0", v, &v0) })?;
     compare("latentsN", &x, &read_f32(&dir.join("latentsN.f32"))?);
@@ -214,6 +214,76 @@ fn qwen_check(dir: &str, prompt: &str, w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
+/// buer-image qwen-edit-check DUMP_DIR IMAGE PROMPT RES: every edit stage against the dumps of
+/// ref_edit.py (diffusers, bf16): preprocessing, vision tower, text encoder, VAE encoder, v0
+/// and the 4-step latents.
+fn qwen_edit_check(dir: &str, image: &str, prompt: &str, res: usize) -> Result<()> {
+    use buer_image::qwen_image::*;
+    let dir = std::path::Path::new(dir);
+    let f = |b: &buer_image::rt::Buf, n: usize| buer_image::vision::rows_f32(b, n);
+    let root = find_snapshot().ok_or_else(|| anyhow::anyhow!("no Qwen-Image 2.1 snapshot"))?;
+    let mut k = QwenImage::new(&root)?;
+    let img = buer_image::image::load(std::path::Path::new(image))?;
+    let (w, h) = buer_image::image::dimensions((res * res) as f64, img.w as f64 / img.h as f64);
+    let c = buer_image::image::resize(&img, w, h);
+    let want = std::fs::read(dir.join("resized.u8"))?;
+    let diff = c.px.iter().zip(&want).filter(|(a, b)| a != b).count();
+    println!("resized {w}x{h}: {diff} of {} bytes differ", want.len());
+    let rgb = buer_image::image::over_white(&c);
+    let order = buer_image::vision::patch_order(h / 16, w / 16);
+    let pv: Vec<f32> = buer_image::vision::patchify(&rgb, h, w, &order).iter().map(|&v| buer_image::rt::bf16_to_f32(v)).collect();
+    compare("pixels", &pv, &read_f32(&dir.join("pixel_values.f32"))?);
+    let t = std::time::Instant::now();
+    let vis = buer_image::vision::Vision::load(&k.ops, &root)?;
+    println!("vision loaded in {:.1}s", t.elapsed().as_secs_f64());
+    let t = std::time::Instant::now();
+    let fe = vis.encode(&k.ops, &rgb, h, w)?;
+    println!("vision encoded {} tokens in {:.0} ms", fe.n, t.elapsed().as_secs_f64() * 1e3);
+    compare("vis", &f(&fe.embeds, fe.n * 4096), &read_f32(&dir.join("vis.f32"))?);
+    for (i, d) in fe.deep.iter().enumerate() {
+        compare(&format!("deep{i}"), &f(d, fe.n * 4096), &read_f32(&dir.join(format!("deep{i}.f32")))?);
+    }
+    drop(vis);
+    let t = std::time::Instant::now();
+    let et = k.encode_edit(prompt, std::slice::from_ref(&c))?;
+    println!("edit prompt encoded ({} rows, slots {:?}) in {:.1}s incl. loads", et.lt, et.slots, t.elapsed().as_secs_f64());
+    let (ours, want) = (f(&et.enc, et.lt * 4096), read_f32(&dir.join("enc.f32"))?);
+    compare("enc", &ours, &want);
+    let text = |v: &[f32]| -> Vec<f32> { v.chunks(4096).enumerate().filter(|(r, _)| !et.slots.iter().any(|&(s, n)| *r >= s && *r < s + n)).flat_map(|(_, c)| c.to_vec()).collect() };
+    compare("enc text", &text(&ours), &text(&want));
+    k.te = None;
+    k.vision = None;
+    let t = std::time::Instant::now();
+    let conds = k.encode_conds(std::slice::from_ref(&c))?;
+    println!("VAE encoded in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    compare("cond", &conds[0].0, &read_f32(&dir.join("cond.f32"))?);
+    let conds = if std::env::var_os("REF_COND").is_some() { vec![(read_f32(&dir.join("cond.f32"))?, h / 16, w / 16)] } else { conds };
+    let enc = if std::env::var_os("REF_ENC").is_some() {
+        let r: Vec<u16> = read_f32(&dir.join("enc.f32"))?.iter().map(|&x| buer_image::rt::f32_to_bf16(x)).collect();
+        k.ops.gpu.upload(&r)
+    } else {
+        et.enc
+    };
+    let et = EditText { enc, lt: et.lt, slots: et.slots };
+    k.vae_enc = None;
+    k.load_transformer(&mut |_, _| {})?;
+    let runs = QwenImage::edit_runs(&et, &conds)?;
+    let t = std::time::Instant::now();
+    let pre = k.prefix_runs(&et.enc, et.lt, &runs)?;
+    println!("prefix {} rows (frame {}) in {:.0} ms", pre.lt, pre.frame, t.elapsed().as_secs_f64() * 1e3);
+    let g = buer_image::krea2::Gen { prompt: prompt.into(), width: w, height: h, steps: 4, seed: 0, latents: Some(read_f32(&dir.join("latents0.f32"))?), images: vec![], cond_res: 0 };
+    let v0 = read_f32(&dir.join("v0.f32"))?;
+    let (x, ms) = k.denoise(&g, &pre, &mut |s, _, _, v| if s == 0 { compare("v0", v, &v0) })?;
+    compare("latentsN", &x, &read_f32(&dir.join("latentsN.f32"))?);
+    println!("step ms {:?}", ms.iter().map(|m| m.round()).collect::<Vec<_>>());
+    k.tr = None;
+    let dec = buer_image::vae::Decoder::load(&k.ops, &root.join("vae"))?;
+    let (gh, gw) = (h / 16, w / 16);
+    let img = dec.decode(&k.ops, &unpack(&x, gh, gw), gh, gw)?;
+    buer_image::vae::save(&dir.join("ours.png"), &img, h, w, dec.out_channels())?;
+    Ok(())
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
@@ -225,11 +295,13 @@ fn parse_gen(args: &[String], default_steps: usize) -> Result<buer_image::krea2:
             let (a, b) = s.split_once('x').ok_or_else(|| anyhow::anyhow!("--size WxH"))?;
             (a.parse()?, b.parse()?)
         }
+        None if args.iter().any(|a| a == "--image") => (0, 0), // from the image
         None => (1024, 1024),
     };
     let steps = arg(args, "--steps").map(|s| s.parse()).transpose()?.unwrap_or(default_steps);
     let seed = arg(args, "--seed").map(|s| s.parse()).transpose()?.unwrap_or_else(random_seed);
-    Ok(buer_image::krea2::Gen { prompt, width: w, height: h, steps, seed, latents: None })
+    let images = args.windows(2).filter(|p| p[0] == "--image").map(|p| std::path::PathBuf::from(&p[1])).collect();
+    Ok(buer_image::krea2::Gen { prompt, width: w, height: h, steps, seed, latents: None, images, cond_res: 0 })
 }
 
 fn random_seed() -> u64 {
@@ -258,7 +330,9 @@ fn krea2_generate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// buer-image qwen-image --prompt TEXT [--size WxH] [--steps 40] [--seed N] [--out PATH] [--int8]
+/// buer-image qwen-image --prompt TEXT [--image PATH ...] [--size WxH] [--steps 40] [--seed N] [--out PATH] [--int8]
+/// With --image the prompt edits that image (several: they are all shown to the model, the
+/// last one sets the default size).
 fn qwen_generate(args: &[String]) -> Result<()> {
     let g = parse_gen(args, buer_image::qwen_image::DEFAULT_STEPS)?;
     let out = std::path::PathBuf::from(arg(args, "--out").unwrap_or_else(|| "qwen-image.png".into()));
@@ -270,9 +344,9 @@ fn qwen_generate(args: &[String]) -> Result<()> {
     let mut k = buer_image::qwen_image::QwenImage::new(&root)?;
     k.low_memory = !args.iter().any(|a| a == "--keep");
     k.int8 = args.iter().any(|a| a == "--int8");
-    eprintln!("{} · {}x{} · {} steps · seed {}", k.ops.gpu.name(), g.width, g.height, g.steps, g.seed);
+    eprintln!("{} · {}x{} · {} steps · seed {}{}", k.ops.gpu.name(), g.width, g.height, g.steps, g.seed, if g.images.is_empty() { String::new() } else { format!(" · editing {} image(s)", g.images.len()) });
     let r = k.generate(&g, &out, &mut |s, n| eprint!("\rstep {}/{n}", s + 1))?;
-    eprintln!("\rload {:.1}s · text {:.2}s · denoise {:.1}s ({:.0} ms/step) · decode {:.2}s · total {:.1}s", r.load, r.text, r.denoise, r.steps_ms.iter().skip(1).sum::<f64>() / (r.steps_ms.len().max(2) - 1) as f64, r.decode, t.elapsed().as_secs_f64());
+    eprintln!("\r{}x{} · load {:.1}s · text {:.2}s · denoise {:.1}s ({:.0} ms/step) · decode {:.2}s · total {:.1}s", r.width, r.height, r.load, r.text, r.denoise, r.steps_ms.iter().skip(1).sum::<f64>() / (r.steps_ms.len().max(2) - 1) as f64, r.decode, t.elapsed().as_secs_f64());
     println!("{}", out.display());
     Ok(())
 }
@@ -294,7 +368,7 @@ fn bench_qwen(args: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
     let pre = k.prefix(&enc, lt)?;
     println!("prefix ({lt} tokens): {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-    let g = buer_image::krea2::Gen { prompt: String::new(), width: size, height: size, steps, seed: 1, latents: None };
+    let g = buer_image::krea2::Gen { prompt: String::new(), width: size, height: size, steps, seed: 1, latents: None, images: vec![], cond_res: 0 };
     let (_, ms) = k.denoise(&g, &pre, &mut |_, _, _, _| {})?;
     let n = (size / 16) * (size / 16);
     let flops = 32.0 * (2.0 * n as f64 * (3.0 * 4096.0 * 4096.0 + 4096.0 * 4096.0 + 3.0 * 4096.0 * 12288.0) + 4.0 * n as f64 * (n + lt) as f64 * 4096.0);
@@ -444,6 +518,10 @@ fn main() -> Result<()> {
         Some("qwen-image-check") => {
             let a: Vec<String> = std::env::args().collect();
             qwen_check(&a[2], &a[3], a[4].parse()?, a[5].parse()?)
+        }
+        Some("qwen-edit-check") => {
+            let a: Vec<String> = std::env::args().collect();
+            qwen_edit_check(&a[2], &a[3], &a[4], a[5].parse()?)
         }
         Some("serve") => buer_image::serve::run(&std::env::args().collect::<Vec<_>>()[2..]),
         Some("krea2-check") => {

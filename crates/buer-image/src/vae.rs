@@ -127,6 +127,11 @@ struct Conv {
 
 impl Conv {
     fn load(ops: &Ops, st: &SafeTensors, p: &str) -> Result<Conv> {
+        Self::load_pad(ops, st, p, 0)
+    }
+
+    /// With the input channels zero-padded to `cin_pad` (when larger), for narrow inputs.
+    fn load_pad(ops: &Ops, st: &SafeTensors, p: &str, cin_pad: usize) -> Result<Conv> {
         let i = st.info(&format!("{p}.weight"))?.clone();
         let w = st.f32(&format!("{p}.weight"))?;
         let (cout, cin) = (i.shape[0], i.shape[1]);
@@ -137,16 +142,17 @@ impl Conv {
             _ => anyhow::bail!("{p}: kernel shape {:?}", i.shape),
         };
         let taps = kh * kw;
-        let mut out = vec![0u16; taps * cout * cin];
+        let cp = cin.max(cin_pad);
+        let mut out = vec![0u16; taps * cout * cp];
         for co in 0..cout {
             for ci in 0..cin {
                 for t in 0..taps {
                     let src = (((co * cin + ci) * kt + (kt - 1)) * kh * kw) + t;
-                    out[(t * cout + co) * cin + ci] = f32_to_bf16(w[src]);
+                    out[(t * cout + co) * cp + ci] = f32_to_bf16(w[src]);
                 }
             }
         }
-        Ok(Conv { w: ops.gpu.upload(&out), b: ops.gpu.upload(&st.f32(&format!("{p}.bias"))?), taps, cin, cout })
+        Ok(Conv { w: ops.gpu.upload(&out), b: ops.gpu.upload(&st.f32(&format!("{p}.bias"))?), taps, cin: cp, cout })
     }
 }
 
@@ -263,7 +269,7 @@ impl Decoder {
         y
     }
 
-    fn conv(&self, ops: &Ops, x: &Act, c: &Conv, res: Option<&Act>, f32_out: bool) -> Act {
+    fn conv(ops: &Ops, x: &Act, c: &Conv, res: Option<&Act>, f32_out: bool) -> Act {
         let y = new_act(ops, x.h, x.w, c.cout, if f32_out { 4 } else { 2 });
         let a = ConvArgs { p: x.pixels() as u32, wp: (x.w + 2) as u32, h: x.h as u32, w: x.w as u32, cin: c.cin as u32, cout: c.cout as u32, guard: x.guard() as u32, taps: c.taps as u32, has_res: res.is_some() as u32 };
         let p = ops.gpu.pipe(if f32_out { "conv_f32" } else { "conv_bf16" }).unwrap();
@@ -272,7 +278,7 @@ impl Decoder {
         y
     }
 
-    fn norm(&self, ops: &Ops, x: &Act, gamma: &Buf, silu: bool) -> Act {
+    fn norm(ops: &Ops, x: &Act, gamma: &Buf, silu: bool) -> Act {
         let y = new_act(ops, x.h, x.w, x.c, 2);
         let a = VNormArgs { p: x.pixels() as u32, wp: (x.w + 2) as u32, h: x.h as u32, w: x.w as u32, c: x.c as u32, guard: x.guard() as u32, silu: silu as u32 };
         let p = ops.gpu.pipe("vnorm").unwrap();
@@ -281,15 +287,15 @@ impl Decoder {
         y
     }
 
-    fn res(&self, ops: &Ops, x: Act, r: &Res) -> Act {
-        let h = r.short.as_ref().map(|s| self.conv(ops, &x, s, None, false));
-        let t = self.norm(ops, &x, &r.n1, true);
-        let t = self.conv(ops, &t, &r.c1, None, false);
-        let t = self.norm(ops, &t, &r.n2, true);
-        self.conv(ops, &t, &r.c2, Some(h.as_ref().unwrap_or(&x)), false)
+    fn res(ops: &Ops, x: &Act, r: &Res) -> Act {
+        let h = r.short.as_ref().map(|s| Self::conv(ops, x, s, None, false));
+        let t = Self::norm(ops, x, &r.n1, true);
+        let t = Self::conv(ops, &t, &r.c1, None, false);
+        let t = Self::norm(ops, &t, &r.n2, true);
+        Self::conv(ops, &t, &r.c2, Some(h.as_ref().unwrap_or(x)), false)
     }
 
-    fn upsample(&self, ops: &Ops, x: &Act) -> Act {
+    fn upsample(ops: &Ops, x: &Act) -> Act {
         let y = new_act(ops, x.h * 2, x.w * 2, x.c, 2);
         let a = UpArgs { h: x.h as u32, w: x.w as u32, c: x.c as u32, gin: x.guard() as u32, gout: y.guard() as u32 };
         let p = ops.gpu.pipe("upsample2x").unwrap();
@@ -298,21 +304,21 @@ impl Decoder {
         y
     }
 
-    fn repad(&self, ops: &Ops, pad: &Act, compact: &Buf, c: usize, ldc: usize, to_padded: bool) {
+    fn repad(ops: &Ops, pad: &Act, compact: &Buf, c: usize, ldc: usize, to_padded: bool) {
         let a = RepadArgs { h: pad.h as u32, w: pad.w as u32, c: c as u32, guard: pad.guard() as u32, to_padded: to_padded as u32, ldc: ldc as u32 };
         let p = ops.gpu.pipe("repad").unwrap();
         ops.gpu.dispatch(p, &[Arg(&pad.buf, 0), Arg(compact, 0)], bytes_of(&a), 2, [(c as u32).div_ceil(128), (pad.h * pad.w) as u32, 1], [128, 1, 1], 0);
     }
 
     /// Single-head self-attention over all pixels (dim 384): S = QKᵀ in query chunks, softmax, PV.
-    fn attention(&self, ops: &Ops, x: Act) -> Act {
+    fn attention(ops: &Ops, x: Act, attn: &AttnBlock) -> Act {
         let g = &ops.gpu;
         let c = x.c;
         let n = x.h * x.w;
-        let t = self.norm(ops, &x, &self.attn.norm, false);
-        let qkv = self.conv(ops, &t, &self.attn.qkv, None, false);
+        let t = Self::norm(ops, &x, &attn.norm, false);
+        let qkv = Self::conv(ops, &t, &attn.qkv, None, false);
         let cq = g.buffer(n * 3 * c * 2);
-        self.repad(ops, &qkv, &cq, 3 * c, 3 * c, false);
+        Self::repad(ops, &qkv, &cq, 3 * c, 3 * c, false);
         // Vᵀ [c, n] so that O = P · V is a GEMM against weights in [N, K] layout.
         let vt = g.buffer(c * n * 2);
         let a = TrArgs { r: n as u32, c: c as u32, ldx: (3 * c) as u32, ldy: n as u32 };
@@ -332,8 +338,8 @@ impl Decoder {
             r0 += rc;
         }
         let op = new_act(ops, x.h, x.w, c, 2);
-        self.repad(ops, &op, &o, c, c, true);
-        self.conv(ops, &op, &self.attn.proj, Some(&x), false)
+        Self::repad(ops, &op, &o, c, c, true);
+        Self::conv(ops, &op, &attn.proj, Some(&x), false)
     }
 
     /// Decode a normalized latent [z, h, w] (as the transformer produces it) to [-1, 1],
@@ -364,11 +370,11 @@ impl Decoder {
             }
         }
         g.begin();
-        let x = self.conv(ops, &x, &self.post_quant, None, false);
-        let x = self.conv(ops, &x, &self.conv_in, None, false);
-        let x = self.res(ops, x, &self.mid[0]);
-        let x = self.attention(ops, x);
-        let mut x = self.res(ops, x, &self.mid[1]);
+        let x = Self::conv(ops, &x, &self.post_quant, None, false);
+        let x = Self::conv(ops, &x, &self.conv_in, None, false);
+        let x = Self::res(ops, &x, &self.mid[0]);
+        let x = Self::attention(ops, x, &self.attn);
+        let mut x = Self::res(ops, &x, &self.mid[1]);
         let dumping = std::env::var_os("BUER_IMAGE_DUMP").is_some();
         if dumping {
             g.finish()?;
@@ -378,11 +384,11 @@ impl Decoder {
         for (ui, u) in self.up.iter().enumerate() {
             let short = u.dup.map(|(ft, cout)| self.dupup(ops, &x, ft, cout));
             for r in &u.res {
-                x = self.res(ops, x, r);
+                x = Self::res(ops, &x, r);
             }
             if let Some(c) = &u.ups {
-                let t = self.upsample(ops, &x);
-                x = self.conv(ops, &t, c, short.as_ref(), false);
+                let t = Self::upsample(ops, &x);
+                x = Self::conv(ops, &t, c, short.as_ref(), false);
             }
             if dumping {
                 g.finish()?;
@@ -390,8 +396,8 @@ impl Decoder {
                 g.begin();
             }
         }
-        let t = self.norm(ops, &x, &self.norm_out, true);
-        let out = self.conv(ops, &t, &self.conv_out, None, true);
+        let t = Self::norm(ops, &x, &self.norm_out, true);
+        let out = Self::conv(ops, &t, &self.conv_out, None, true);
         g.finish()?;
         let (oh, ow, oc) = (out.h, out.w, out.c);
         let src = out.buf.slice::<f32>();
@@ -406,6 +412,169 @@ impl Decoder {
             }
         }
         Ok(img)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PickArgs {
+    h: u32,
+    w: u32,
+    cin: u32,
+    cout: u32,
+    gy: u32,
+    gx: u32,
+    go: u32,
+    ft: u32,
+    stride: u32,
+}
+
+struct Down {
+    res: Vec<Res>,
+    /// The stride-2 conv (`downsampler.resample.1`), when the block downsamples.
+    conv: Option<Conv>,
+    /// AvgDown3D temporal factor (1 or 2).
+    ft: usize,
+}
+
+/// AutoencoderKLQwenImage21's encoder for one RGBA frame → normalized 64-channel latent.
+///
+/// Same single-frame reduction as the decoder: causal convs are 2D convs with the last temporal
+/// tap, and the temporal downsamplers' `time_conv` never runs on the first chunk. A residual
+/// down-block is two residual blocks, the stride-2 conv (computed at full resolution and sampled
+/// at odd pixels, which is what "ZeroPad right/bottom + 3x3 stride 2" reads), plus an
+/// AvgDown3D shortcut of the block's input.
+pub struct Encoder {
+    conv_in: Conv,
+    down: Vec<Down>,
+    mid: [Res; 2],
+    attn: AttnBlock,
+    norm_out: Buf,
+    conv_out: Conv,
+    quant: Conv,
+    pub z: usize,
+    mean: Vec<f32>,
+    std: Vec<f32>,
+}
+
+/// Input channels are padded to this for the first conv (the GEMM's K).
+const ENC_CIN: usize = 32;
+
+impl Encoder {
+    pub fn load(ops: &Ops, dir: &Path) -> Result<Encoder> {
+        let st = SafeTensors::open_dir(dir).context("open the VAE")?;
+        let cfg: serde_json::Value = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let floats = |k: &str| cfg[k].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect::<Vec<_>>()).with_context(|| format!("VAE config: {k}"));
+        if !cfg["is_residual"].as_bool().unwrap_or(false) {
+            anyhow::bail!("image conditioning needs the residual (Qwen-Image 2.1) VAE");
+        }
+        let nblocks = cfg["dim_mult"].as_array().map(|a| a.len()).unwrap_or(5);
+        let tdown: Vec<bool> = cfg["temperal_downsample"].as_array().map(|a| a.iter().map(|v| v.as_bool().unwrap_or(false)).collect()).unwrap_or_default();
+        let mut down = vec![];
+        for i in 0..nblocks {
+            let p = format!("encoder.down_blocks.{i}");
+            let res = (0..2).map(|j| Res::load(ops, &st, &format!("{p}.resnets.{j}"))).collect::<Result<Vec<_>>>()?;
+            let cp = format!("{p}.downsampler.resample.1");
+            let conv = if st.has(&format!("{cp}.weight")) { Some(Conv::load(ops, &st, &cp)?) } else { None };
+            let ft = if conv.is_some() && tdown.get(i).copied().unwrap_or(false) { 2 } else { 1 };
+            down.push(Down { res, conv, ft });
+        }
+        let quant = Conv::load(ops, &st, "quant_conv")?;
+        Ok(Encoder {
+            conv_in: Conv::load_pad(ops, &st, "encoder.conv_in", ENC_CIN)?,
+            down,
+            mid: [Res::load(ops, &st, "encoder.mid_block.resnets.0")?, Res::load(ops, &st, "encoder.mid_block.resnets.1")?],
+            attn: AttnBlock {
+                norm: ops.gpu.upload(&st.f32("encoder.mid_block.attentions.0.norm.gamma")?),
+                qkv: Conv::load(ops, &st, "encoder.mid_block.attentions.0.to_qkv")?,
+                proj: Conv::load(ops, &st, "encoder.mid_block.attentions.0.proj")?,
+            },
+            norm_out: ops.gpu.upload(&st.f32("encoder.norm_out.gamma")?),
+            conv_out: Conv::load(ops, &st, "encoder.conv_out")?,
+            z: quant.cout / 2,
+            quant,
+            mean: floats("latents_mean")?,
+            std: floats("latents_std")?,
+        })
+    }
+
+    /// Spatial downsampling factor.
+    pub fn scale(&self) -> usize {
+        1 << self.down.iter().filter(|d| d.conv.is_some()).count()
+    }
+
+    fn pick(ops: &Ops, y: &Act, x: &Act, ft: usize, stride: usize) -> Act {
+        let (h, w) = (y.h / stride, y.w / stride);
+        let o = new_act(ops, h, w, y.c, 2);
+        let a = PickArgs { h: h as u32, w: w as u32, cin: x.c as u32, cout: y.c as u32, gy: y.guard() as u32, gx: x.guard() as u32, go: o.guard() as u32, ft: ft as u32, stride: stride as u32 };
+        let p = ops.gpu.pipe("down_pick").unwrap();
+        ops.gpu.dispatch(p, &[Arg(&y.buf, 0), Arg(&x.buf, 0), Arg(&o.buf, 0)], bytes_of(&a), 3, [(y.c as u32).div_ceil(64), ((w + 2) as u32).div_ceil(4), (h + 2) as u32], [64, 4, 1], 0);
+        o
+    }
+
+    /// RGBA in [-1, 1], channel-major [4, h, w] (h, w multiples of the scale) → the normalized
+    /// latent's mean as packed tokens [(h/s)·(w/s), z], raster order, bf16-rounded.
+    pub fn encode(&self, ops: &Ops, img: &[f32], h: usize, w: usize) -> Result<Vec<f32>> {
+        let g = &ops.gpu;
+        for p in ["conv_bf16", "conv_f32", "vnorm", "repad", "softmax_rows", "transpose_bf16", "down_pick"] {
+            g.pipe(p)?;
+        }
+        let s = self.scale();
+        if h % s != 0 || w % s != 0 {
+            anyhow::bail!("{w}x{h} is not a multiple of {s}");
+        }
+        let c = img.len() / (h * w);
+        let x = new_act(ops, h, w, ENC_CIN, 2);
+        {
+            let d = x.buf.slice_mut::<u16>();
+            d.fill(0);
+            let gd = x.guard();
+            for y in 0..h {
+                for xx in 0..w {
+                    let row = gd + (y + 1) * (w + 2) + xx + 1;
+                    for k in 0..c.min(4) {
+                        d[row * ENC_CIN + k] = f32_to_bf16(img[k * h * w + y * w + xx]);
+                    }
+                }
+            }
+        }
+        g.begin();
+        let mut x = Decoder::conv(ops, &x, &self.conv_in, None, false);
+        for d in &self.down {
+            let input = x;
+            let t = Decoder::res(ops, &input, &d.res[0]);
+            let t = Decoder::res(ops, &t, &d.res[1]);
+            x = match &d.conv {
+                Some(cv) => {
+                    let full = Decoder::conv(ops, &t, cv, None, false);
+                    Self::pick(ops, &full, &input, d.ft, 2)
+                }
+                None => Self::pick(ops, &t, &input, 1, 1),
+            };
+        }
+        let x = Decoder::res(ops, &x, &self.mid[0]);
+        let x = Decoder::attention(ops, x, &self.attn);
+        let x = Decoder::res(ops, &x, &self.mid[1]);
+        let t = Decoder::norm(ops, &x, &self.norm_out, true);
+        let t = Decoder::conv(ops, &t, &self.conv_out, None, false);
+        let out = Decoder::conv(ops, &t, &self.quant, None, false);
+        g.finish()?;
+        let (oh, ow, oc) = (out.h, out.w, out.c);
+        let src = out.buf.slice::<u16>();
+        let gd = out.guard();
+        let r = |v: f32| crate::rt::bf16_to_f32(f32_to_bf16(v));
+        let mut z = vec![0f32; oh * ow * self.z];
+        for y in 0..oh {
+            for xx in 0..ow {
+                let row = gd + (y + 1) * (ow + 2) + xx + 1;
+                for k in 0..self.z {
+                    let v = crate::rt::bf16_to_f32(src[row * oc + k]);
+                    // (z - mean) / std in bf16, as the pipeline does
+                    z[(y * ow + xx) * self.z + k] = r(r(v - r(self.mean[k])) / r(self.std[k]));
+                }
+            }
+        }
+        Ok(z)
     }
 }
 

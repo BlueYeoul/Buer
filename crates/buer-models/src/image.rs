@@ -22,11 +22,39 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Whether a model can edit images: Buer's Qwen-Image 2.1 engine (`buer-image serve --model
+/// qwen-image`).
+pub fn edits_images(e: &crate::config::ModelEntry) -> bool {
+    match &e.backend {
+        BackendConfig::Server { cmd, .. } => cmd.iter().any(|a| a == "qwen-image"),
+        _ => false,
+    }
+}
+
+/// The request's condition images, as absolute paths that exist.
+fn condition_images(req: &Value) -> Result<Vec<PathBuf>> {
+    let Some(list) = req["images"].as_array() else { return Ok(vec![]) };
+    let mut out = vec![];
+    for v in list {
+        let p = v.as_str().context("images: a list of file paths")?;
+        let p = PathBuf::from(p.strip_prefix("~/").map(|r| format!("{}/{r}", std::env::var("HOME").unwrap_or_default())).unwrap_or_else(|| p.to_string()));
+        let p = std::fs::canonicalize(&p).with_context(|| format!("condition image {} not found", p.display()))?;
+        out.push(p);
+    }
+    if out.len() > 4 {
+        bail!("at most 4 condition images");
+    }
+    Ok(out)
+}
+
 /// Handle `{"op":"image", "prompt":…, "model"?, "width"?, "height"?, "steps"?, "seed"?,
-/// "negative"?, "out"?, "timeout_secs"?, "job"?}`. With `job`, the job's progress can be read
+/// "negative"?, "out"?, "images"?, "timeout_secs"?, "job"?}`. `images` (file paths) makes it an
+/// edit: the prompt is applied to those images by a model that can edit (Qwen-Image 2.1), and
+/// without a size the output takes the last image's aspect ratio. With `job`, the job's progress can be read
 /// meanwhile with `{"op":"job","id":job}` (see [`progress_line`]).
 pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &Value, cancel: &crate::server::Cancel) -> Result<Value> {
     let prompt = req["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?;
+    let images = condition_images(req)?;
     let enabled = sched.of_kind("image");
     let name = match req["model"].as_str() {
         Some(m) => {
@@ -35,9 +63,13 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
             }
             m.to_string()
         }
+        None if !images.is_empty() => enabled.iter().find(|e| cfg.entry(e).is_some_and(edits_images)).cloned().context("editing images needs Qwen-Image 2.1 (qwen-image), which is not enabled")?,
         None => enabled.first().cloned().with_context(|| format!("no image model is enabled; set one up in {}", home.join("models.json").display()))?,
     };
     let entry = cfg.entry(&name).context("model missing from models.json")?;
+    if !images.is_empty() && !edits_images(entry) {
+        bail!("`{name}` cannot edit images; use qwen-image");
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let out = match req["out"].as_str() {
         Some(p) => PathBuf::from(p),
@@ -63,11 +95,17 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
     let waited = t.elapsed();
     let seed: u64 = vars[6].1.parse().unwrap_or(0);
     let mut result = json!({"model": name, "prompt": prompt, "seed": seed, "width": num("width", 1024), "height": num("height", 1024)});
+    if !images.is_empty() {
+        result["images"] = json!(images);
+    }
     if let Some(n) = req["negative"].as_str().filter(|n| !n.trim().is_empty()) {
         result["negative"] = json!(n);
     }
     match &entry.backend {
         BackendConfig::Command { cmd, env, cwd } => {
+            if !images.is_empty() {
+                bail!("`{name}` is a command-line image model; it cannot take condition images");
+            }
             let args = fill(cmd, &vars);
             let log = home.join("logs").join(format!("{name}.log"));
             let peak = run_job(&args, env, cwd.as_deref(), &log, Duration::from_secs(num("job_timeout_secs", 3600)), cancel)?;
@@ -80,10 +118,19 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
         }
         BackendConfig::Server { .. } => {
             let ep = lease.endpoint().context("image server has no endpoint")?.trim_end_matches('/').to_string();
-            let body = json!({
+            let mut body = json!({
                 "prompt": prompt, "negative_prompt": vars[1].1, "width": num("width", 1024), "height": num("height", 1024),
                 "steps": num("steps", 20), "seed": vars[6].1.parse::<u64>().unwrap_or(0), "out": out,
             });
+            if !images.is_empty() {
+                body["images"] = json!(images);
+                // without a size the server sizes the output from the last image
+                for k in ["width", "height"] {
+                    if req[k].as_u64().is_none() {
+                        body.as_object_mut().unwrap().remove(k);
+                    }
+                }
+            }
             let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(num("job_timeout_secs", 3600))).build();
             let (a2, url) = (agent.clone(), format!("{ep}/generate"));
             let h = std::thread::spawn(move || -> Result<Value> { Ok(a2.post(&url).send_json(body).with_context(|| format!("POST {url}"))?.into_json()?) });

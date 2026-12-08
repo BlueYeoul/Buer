@@ -20,8 +20,9 @@ struct AttnArgs {
   uint ldq, ldk, ldv, ldo, ldg;
   float scale;   // 1/sqrt(d), applied to S before softmax
   uint gate;     // 1: multiply the output by sigmoid(G)
-  uint causal;   // 1: query i sees keys 0..=i (Lq == Lk)
+  uint causal;   // 1: query i sees keys 0..=qoff+i
   uint bq, bk, bo; // per-batch element strides (grid z = batch), for Q/G, K/V and O
+  uint qoff;       // causal: query i sits at key position qoff + i
 };
 
 constant constexpr int BKV = 64, HD = 128;
@@ -60,7 +61,7 @@ kernel void attn_t(device const bfloat* Q [[buffer(0)]], device const bfloat* K 
 
   const float sc = a.scale * 1.4426950408889634f;
   const uint row = tid / TPR, c0 = (tid % TPR) * CPT;
-  const uint kend = a.causal ? min(a.Lk, q0 + TQ) : a.Lk;
+  const uint kend = a.causal ? min(a.Lk, a.qoff + q0 + TQ) : a.Lk;
   for (uint k0 = 0; k0 < kend; k0 += TK) {
     auto sK = tK.slice(0, k0);
     auto cS = op1.template get_destination_cooperative_tensor<decltype(sQ), decltype(sK), float>();
@@ -74,7 +75,7 @@ kernel void attn_t(device const bfloat* Q [[buffer(0)]], device const bfloat* K 
 #pragma unroll
     for (int c = 0; c < CPT; ++c) {
       v[c] = Ss[row * TK + c0 + c] * sc;
-      if (edge && (k0 + c0 + c >= a.Lk || (a.causal && k0 + c0 + c > q0 + row))) v[c] = -INFINITY;
+      if (edge && (k0 + c0 + c >= a.Lk || (a.causal && k0 + c0 + c > a.qoff + q0 + row))) v[c] = -INFINITY;
       mx = max(mx, v[c]);
     }
 #pragma unroll

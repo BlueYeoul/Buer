@@ -281,7 +281,20 @@ fn generate(k: &mut Engine, v: &Value, prog: &Arc<Mutex<Progress>>) -> Result<(u
     let prompt = v["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?.to_string();
     let num = |key: &str, d: u64| v[key].as_u64().unwrap_or(d) as usize;
     let mul = k.multiple();
-    let (w, h) = (num("width", 1024) / mul * mul, num("height", 1024) / mul * mul);
+    let images: Vec<PathBuf> = v["images"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
+    // Condition images: each is resized to an area of 1024², and the output takes the last
+    // one's aspect ratio unless a size is given.
+    let mut cond_tokens = 0;
+    let (mut dw, mut dh) = (1024, 1024);
+    for p in &images {
+        let img = match crate::image::load(p) {
+            Ok(i) => i,
+            Err(e) => return Ok((400, json!({"error": format!("cannot read the image: {e:#}")}))),
+        };
+        (dw, dh) = crate::image::dimensions(1024.0 * 1024.0, img.w as f64 / img.h as f64);
+        cond_tokens += (dw / 16) * (dh / 16);
+    }
+    let (w, h) = (num("width", dw as u64) / mul * mul, num("height", dh as u64) / mul * mul);
     if !(256..=2048).contains(&w) || !(256..=2048).contains(&h) {
         return Ok((400, json!({"error": "width and height must be within 256..2048"})));
     }
@@ -292,9 +305,11 @@ fn generate(k: &mut Engine, v: &Value, prog: &Arc<Mutex<Progress>>) -> Result<(u
         None => std::env::temp_dir().join(format!("{}-{seed}.png", k.id())),
     };
     let t = Instant::now();
-    let tokens = (w / 16) * (h / 16);
+    // a step's cost grows with the condition tokens it attends to (measured: ~half a target token each)
+    let tokens = (w / 16) * (h / 16) + cond_tokens / 2;
     prog.lock().unwrap().job = Some(Job { started: t, steps, done: 0, tokens, pixels: w * h, first: None, last: None });
-    let rep = k.generate(&Gen { prompt, width: w, height: h, steps, seed, latents: None }, &out, &mut |s, _| {
+    let n_images = images.len();
+    let rep = k.generate(&Gen { prompt, width: w, height: h, steps, seed, latents: None, images, cond_res: 0 }, &out, &mut |s, _| {
         if let Some(j) = prog.lock().unwrap().job.as_mut() {
             j.done = s + 1;
             j.last = Some(Instant::now());
@@ -306,5 +321,5 @@ fn generate(k: &mut Engine, v: &Value, prog: &Arc<Mutex<Progress>>) -> Result<(u
         p.step_rate = Some(rep.denoise / steps as f64 / tokens as f64);
         p.decode_rate = Some(rep.decode / (w * h) as f64);
     }
-    Ok((200, json!({"path": out, "seed": seed, "width": w, "height": h, "steps": steps, "seconds": t.elapsed().as_secs_f64(), "denoise_seconds": rep.denoise})))
+    Ok((200, json!({"path": out, "seed": seed, "width": w, "height": h, "steps": steps, "images": n_images, "seconds": t.elapsed().as_secs_f64(), "denoise_seconds": rep.denoise})))
 }

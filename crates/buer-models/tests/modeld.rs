@@ -39,6 +39,9 @@ fn fake_model_main() {
         let req = read_request(&mut c);
         let body = if req.starts_with("POST /generate") {
             assert!(req.contains("\"prompt\":\"a red fox\""), "{req}");
+            if let Ok(log) = std::env::var("MEMHOG_REQ_LOG") {
+                std::fs::write(log, req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+            }
             json!({"image": base64::engine::general_purpose::STANDARD.encode(PNG)}).to_string()
         } else {
             "{}".into()
@@ -133,6 +136,37 @@ fn call(home: &Path, req: Value) -> anyhow::Result<Value> {
 fn state(home: &Path, name: &str) -> Value {
     let st = call(home, json!({"op": "status"})).unwrap();
     st["models"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap().clone()
+}
+
+#[test]
+fn image_edits_go_to_a_model_that_can_edit_with_their_images() {
+    let (pk, pq) = (free_port(), free_port());
+    let log = std::env::temp_dir().join(format!("buer-edit-req-{}-{pq}.json", std::process::id()));
+    let mut q = server_entry("qwen-image", "image", pq, 64, format!("http://127.0.0.1:{pq}"));
+    if let BackendConfig::Server { cmd, env, .. } = &mut q.backend {
+        cmd.push("qwen-image".into()); // what marks the Qwen-Image engine (one more test filter here)
+        env.insert("MEMHOG_REQ_LOG".into(), log.display().to_string());
+    }
+    // krea2 is listed first, so it is the default for plain prompts
+    let cfg = ModelsConfig { budget_gb: Some(4.0), reserve_gb: 0.0, models: vec![server_entry("krea2", "image", pk, 64, format!("http://127.0.0.1:{pk}")), q] };
+    let (d, _sched) = start(cfg);
+    let home = d.home.clone();
+    let input = home.join("in.png");
+    std::fs::write(&input, PNG).unwrap();
+
+    let r = call(&home, json!({"op": "image", "prompt": "a red fox", "images": [input], "timeout_secs": 60})).unwrap();
+    assert_eq!(r["model"], "qwen-image");
+    assert_eq!(r["images"][0].as_str().unwrap(), std::fs::canonicalize(&input).unwrap().display().to_string());
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
+    assert_eq!(sent["images"][0], r["images"][0]);
+    // no size given: the server sizes the output from the image
+    assert!(sent.get("width").is_none() && sent.get("height").is_none(), "{sent}");
+
+    let e = call(&home, json!({"op": "image", "model": "krea2", "prompt": "a red fox", "images": [input]})).unwrap_err().to_string();
+    assert!(e.contains("cannot edit"), "{e}");
+    let e = call(&home, json!({"op": "image", "prompt": "a red fox", "images": [home.join("missing.png")]})).unwrap_err().to_string();
+    assert!(e.contains("not found"), "{e}");
+    let _ = std::fs::remove_file(log);
 }
 
 #[test]

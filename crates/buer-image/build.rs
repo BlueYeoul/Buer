@@ -8,7 +8,7 @@ fn main() {
     cc::Build::new().file("src/metal/rt.mm").flag("-fobjc-arc").flag("-std=c++17").flag("-O2").compile("bim_rt");
     println!("cargo:rustc-link-lib=c++");
     println!("cargo:rustc-link-lib=objc");
-    for f in ["Metal", "Foundation"] {
+    for f in ["Metal", "Foundation", "ImageIO", "CoreGraphics"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
 

@@ -127,7 +127,7 @@ fn attention_batched_short_sequences() {
     let ob = gpu.buffer(nb * l * h * 128 * 2);
     gpu.begin();
     let base = M::bf16(&qb, ld);
-    ops.attn(base, base.col(h * 128), base.col(2 * h * 128), M::bf16(&ob, h * 128), None, l, l, h, h, Batch { n: nb, q: l * ld, kv: l * ld, o: l * h * 128, causal: false });
+    ops.attn(base, base.col(h * 128), base.col(2 * h * 128), M::bf16(&ob, h * 128), None, l, l, h, h, Batch { n: nb, q: l * ld, kv: l * ld, o: l * h * 128, ..Default::default() });
     gpu.finish().unwrap();
     let f = bf(&qkv);
     let mut want = vec![];
@@ -323,4 +323,107 @@ fn layernorm_scale_only() {
     }
     close("layernorm scale", &bf(y1.slice::<u16>()), &w1, 1e-2);
     close("layernorm plain", &bf(y2.slice::<u16>()), &w2, 1e-2);
+}
+
+/// Attention with an arbitrary mask and scale, f64 (one kv head per head).
+fn attn_ref_mask(q: &[f32], k: &[f32], v: &[f32], lq: usize, h: usize, ld: usize, scale: f64, see: impl Fn(usize, usize) -> bool) -> Vec<f32> {
+    let mut o = vec![0f32; lq * h * 128];
+    for hh in 0..h {
+        for i in 0..lq {
+            let keys: Vec<usize> = (0..lq).filter(|&j| see(i, j)).collect();
+            let s: Vec<f64> = keys.iter().map(|&j| (0..128).map(|d| q[i * ld + hh * 128 + d] as f64 * k[j * ld + hh * 128 + d] as f64).sum::<f64>() * scale).collect();
+            let mx = s.iter().cloned().fold(f64::MIN, f64::max);
+            let e: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
+            let z: f64 = e.iter().sum();
+            for d in 0..128 {
+                o[i * h * 128 + hh * 128 + d] = (keys.iter().zip(&e).map(|(&j, w)| w * v[j * ld + hh * 128 + d] as f64).sum::<f64>() / z) as f32;
+            }
+        }
+    }
+    o
+}
+
+#[test]
+fn attention_block_causal_segments_and_scale() {
+    // The edit prefix: text (causal) | image block (bidirectional) | text (causal, offset),
+    // one call per segment with qoff; and a custom softmax scale (the 72-wide vision heads).
+    let ops = Ops::new().unwrap();
+    let gpu = &ops.gpu;
+    let mut rng = Rng(5);
+    let (h, ld) = (2usize, 3 * 2 * 128);
+    let segs = [(0usize, 37usize, true), (37, 37 + 70, false), (107, 150, true)];
+    let l = 150;
+    let qkv = rng.bf(l * ld, 2.0);
+    let qb = gpu.upload(&qkv);
+    let ob = gpu.buffer(l * h * 128 * 2);
+    let ob2 = gpu.buffer(l * h * 128 * 2);
+    gpu.begin();
+    let b = M::bf16(&qb, ld);
+    for &(a, e, text) in &segs {
+        ops.attn(b.row(a), b.col(h * 128), b.col(2 * h * 128), M::bf16(&ob, h * 128).row(a), None, e - a, e, h, h, Batch { causal: text, qoff: a, ..Default::default() });
+    }
+    ops.attn(b, b.col(h * 128), b.col(2 * h * 128), M::bf16(&ob2, h * 128), None, l, l, h, h, Batch { scale: 0.3, ..Default::default() });
+    gpu.finish().unwrap();
+    let f = bf(&qkv);
+    let block = |i: usize| segs.iter().position(|&(a, e, _)| i >= a && i < e).unwrap();
+    let want = attn_ref_mask(&f, &f[h * 128..], &f[2 * h * 128..], l, h, ld, 1.0 / (128f64).sqrt(), |i, j| j <= i || (block(i) == block(j) && !segs[block(i)].2));
+    close("attn block-causal", &bf(ob.slice::<u16>()), &want, 2e-2);
+    let want = attn_ref_mask(&f, &f[h * 128..], &f[2 * h * 128..], l, h, ld, 0.3, |_, _| true);
+    close("attn scale", &bf(ob2.slice::<u16>()), &want, 2e-2);
+}
+
+#[test]
+fn rope_half_gelu_and_affine_layernorm() {
+    let ops = Ops::new().unwrap();
+    let gpu = &ops.gpu;
+    let mut rng = Rng(9);
+    // rope_half: 3 rows, 2 heads of stride 128, rotating the first 2*36 dims
+    let (l, heads, stride, nh) = (3usize, 2usize, 128usize, 36usize);
+    let x = rng.bf(l * heads * stride, 1.0);
+    let cs: Vec<f32> = (0..l * nh).map(|i| (i as f32 * 0.1).cos()).collect();
+    let sn: Vec<f32> = (0..l * nh).map(|i| (i as f32 * 0.1).sin()).collect();
+    let xb = gpu.upload(&x);
+    let (cb, sb) = (gpu.upload(&cs), gpu.upload(&sn));
+    // gelu (erf) and affine layernorm over one row of 300
+    let d = 300;
+    let v: Vec<f32> = (0..d).map(|_| rng.f() * 4.0).collect();
+    let w: Vec<f32> = (0..d).map(|_| rng.f()).collect();
+    let bias: Vec<f32> = (0..d).map(|_| rng.f()).collect();
+    let (vb, wb, bb) = (gpu.upload(&v), gpu.upload(&w), gpu.upload(&bias));
+    let (gout, lout) = (gpu.buffer(d * 4), gpu.buffer(d * 2));
+    gpu.begin();
+    ops.rope_half(M::bf16(&xb, heads * stride), &cb, &sb, l, heads, stride, nh);
+    ops.bias_act(M::f32(&vb, d), None, M::f32(&gout, d), 1, d, Act::Gelu);
+    ops.layernorm_affine(M::f32(&vb, d), &wb, &bb, M::bf16(&lout, d), 1, d, 1e-6);
+    gpu.finish().unwrap();
+    let xf = bf(&x);
+    let mut want = xf.clone();
+    for t in 0..l {
+        for hh in 0..heads {
+            for j in 0..nh {
+                let p = t * heads * stride + hh * stride;
+                let (c, s) = (cs[t * nh + j], sn[t * nh + j]);
+                let (a, b) = (xf[p + j], xf[p + j + nh]);
+                want[p + j] = a * c - b * s;
+                want[p + j + nh] = b * c + a * s;
+            }
+        }
+    }
+    close("rope_half", &bf(xb.slice::<u16>()), &want, 1e-2);
+    // erf by series, plenty accurate for |x| <= 4
+    let erf = |x: f64| -> f64 {
+        let (mut sum, mut term, mut n) = (0.0, x, 0.0);
+        while term.abs() > 1e-16 && n < 200.0 {
+            sum += term / (2.0 * n + 1.0);
+            n += 1.0;
+            term *= -x * x / n;
+        }
+        sum * 2.0 / std::f64::consts::PI.sqrt()
+    };
+    let want: Vec<f32> = v.iter().map(|&x| (0.5 * x as f64 * (1.0 + erf(x as f64 / 2f64.sqrt()))) as f32).collect();
+    close("gelu erf", gout.slice::<f32>(), &want, 1e-5);
+    let mu = v.iter().map(|&x| x as f64).sum::<f64>() / d as f64;
+    let var = v.iter().map(|&x| (x as f64 - mu).powi(2)).sum::<f64>() / d as f64;
+    let want: Vec<f32> = (0..d).map(|i| ((v[i] as f64 - mu) / (var + 1e-6).sqrt() * w[i] as f64 + bias[i] as f64) as f32).collect();
+    close("layernorm affine", &bf(lout.slice::<u16>()), &want, 1e-2);
 }

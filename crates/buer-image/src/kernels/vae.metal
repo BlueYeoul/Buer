@@ -173,3 +173,38 @@ kernel void dupup(device const bfloat* X [[buffer(0)]], device bfloat* Y [[buffe
   uint Wo = 2 * a.W + 2;
   Y[(ulong)(a.gout + (oy + 1) * Wo + ox + 1) * a.Cout + oc] = X[(ulong)(a.gin + (oy / 2 + 1) * (a.W + 2) + ox / 2 + 1) * a.Cin + src];
 }
+
+struct PickArgs { uint H, W, cin, cout, gy, gx, go, ft, stride; };
+
+// The encoder's down-block epilogue onto an output grid of H x W interior pixels:
+//   stride 2: O = Y[2y+1, 2x+1] (a stride-2 "ZeroPad right/bottom + 3x3" conv taken from the
+//             same-padded full-resolution conv Y) + AvgDown3D(X): the 2x2 mean of X's channel
+//             o (ft 1) or, with a temporal factor of 2, of channel o/2 for odd o and 0 for even o
+//             (the zero frame padded in front).
+//   stride 1: O = Y + X.
+kernel void down_pick(device const bfloat* Y [[buffer(0)]], device const bfloat* X [[buffer(1)]], device bfloat* O [[buffer(2)]],
+                      constant PickArgs& a [[buffer(3)]], uint3 gid [[thread_position_in_grid]]) {
+  uint c = gid.x, ox = gid.y, oy = gid.z;  // padded output coordinates
+  uint Wo = a.W + 2, Ho = a.H + 2;
+  if (c >= a.cout || ox >= Wo || oy >= Ho) return;
+  device bfloat* o = O + (ulong)(a.go + oy * Wo + ox) * a.cout + c;
+  if (oy == 0 || ox == 0 || oy > a.H || ox > a.W) { *o = bfloat(0); return; }
+  uint iy = oy - 1, ix = ox - 1;
+  if (a.stride == 1) {
+    ulong i = (ulong)(a.gy + oy * Wo + ox);
+    *o = bfloat(float(Y[i * a.cout + c]) + float(X[(ulong)(a.gx + oy * Wo + ox) * a.cin + c]));
+    return;
+  }
+  uint Wi = 2 * a.W + 2;
+  float y = float(Y[(ulong)(a.gy + (2 * iy + 2) * Wi + (2 * ix + 2)) * a.cout + c]);
+  float s = 0;
+  bool zero = a.ft == 2 && (c % 2 == 0);
+  if (!zero) {
+    uint ci = a.ft == 2 ? c / 2 : c;
+    for (uint dy = 0; dy < 2; ++dy)
+      for (uint dx = 0; dx < 2; ++dx)
+        s += float(X[(ulong)(a.gx + (2 * iy + 1 + dy) * Wi + (2 * ix + 1 + dx)) * a.cin + ci]);
+    s = float(bfloat(s * 0.25f));
+  }
+  *o = bfloat(y + s);
+}
