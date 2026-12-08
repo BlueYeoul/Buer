@@ -331,6 +331,8 @@ pub struct QwenImage {
     pub vae: Option<crate::vae::Decoder>,
     pub low_memory: bool,
     pub int8: bool,
+    /// Set from another thread to stop the current image at its next step.
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Find the Qwen-Image 2.1 snapshot in the Hugging Face cache.
@@ -344,7 +346,7 @@ pub fn find_snapshot() -> Option<PathBuf> {
 
 impl QwenImage {
     pub fn new(root: &Path) -> Result<QwenImage> {
-        Ok(QwenImage { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false })
+        Ok(QwenImage { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false, cancel: Default::default() })
     }
 
     pub fn load_all(&mut self) -> Result<()> {
@@ -510,6 +512,9 @@ impl QwenImage {
         let out = g.buffer(n * Z * 4);
         let mut ms = vec![];
         for step in 0..gen.steps {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
             let (m, o) = &times[step];
             mods.slice_mut::<f32>().copy_from_slice(&kernel_mod(m));
             for (d, v) in oscale.slice_mut::<f32>().iter_mut().zip(o) {

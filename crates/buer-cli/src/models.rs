@@ -65,7 +65,7 @@ pub fn start(cfg: &Config) -> Result<Option<Arc<Scheduler>>> {
     let sched = mc.build(&cfg.home, &builtin);
     sched.spawn_reaper(Duration::from_secs(15));
     let home = cfg.home.clone();
-    let extra: Handler = Arc::new(move |req: &Value, s: &Arc<Scheduler>| {
+    let extra: Handler = Arc::new(move |req: &Value, s: &Arc<Scheduler>, cancel: &server::Cancel| {
         let op = req["op"].as_str()?;
         let str_ = |k: &str| req[k].as_str();
         Some(match op {
@@ -80,7 +80,7 @@ pub fn start(cfg: &Config) -> Result<Option<Arc<Scheduler>>> {
                 let t = voice.transcribe_here(std::path::Path::new(str_("path").context("path")?), str_("language"))?;
                 Ok(json!({"text": t.text, "language": t.language}))
             })(),
-            "image" => buer_models::image::generate(s, &mc, &home, req),
+            "image" => buer_models::image::generate(s, &mc, &home, req, cancel),
             _ => return None,
         })
     });

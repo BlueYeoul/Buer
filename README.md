@@ -217,6 +217,9 @@ a `generate_image` tool.
   its spinner, and the Discord bot says when the model is loading and how long the image
   will take. The estimate uses the pace of the steps after the first, plus the last
   image's decode time.
+- **Cancelling:** a request whose client goes away (Ctrl+C, a restarted bot) is cancelled:
+  it leaves the memory queue, a command job is stopped, and `buer-image` stops the image at
+  its next step (`POST /cancel`) and stays loaded for the next one.
 
 Qwen is set to `external` by default, so an image job can never free its memory. To let
 modeld stop Qwen when memory is needed and restart it on the next turn, run

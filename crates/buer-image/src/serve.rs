@@ -1,6 +1,7 @@
 //! `buer-image serve`: keep a model (Krea 2 Turbo or Qwen-Image 2.1) resident and answer Buer's image-server protocol on
 //! localhost. GET /health → {"ok":true} once loaded (503 before); GET /progress → what it is
-//! doing (phase, step/steps, elapsed, eta in seconds); POST /generate {prompt, width, height, steps, seed,
+//! doing (phase, step/steps, elapsed, eta in seconds); POST /cancel stops the current image;
+//! POST /generate {prompt, width, height, steps, seed,
 //! out} → {"path", "seed", "seconds", …}. One request at a time (the GPU is the bottleneck).
 
 use crate::krea2::{Gen, Krea2, Report};
@@ -34,6 +35,12 @@ impl Engine {
         match self {
             Engine::Krea2(_) => "Krea 2 Turbo",
             Engine::Qwen(_) => "Qwen-Image 2.1",
+        }
+    }
+    fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        match self {
+            Engine::Krea2(k) => k.cancel.clone(),
+            Engine::Qwen(k) => k.cancel.clone(),
         }
     }
     fn device(&self) -> String {
@@ -113,15 +120,16 @@ pub fn run(args: &[String]) -> Result<()> {
     let prog = Arc::new(Mutex::new(Progress::default()));
     prog.lock().unwrap().loading = Some((String::new(), 0, 0, t));
     let (tx, rx) = mpsc::channel::<(TcpStream, Value)>();
+    let cancel = k.cancel_flag();
     {
-        let prog = prog.clone();
+        let (prog, cancel) = (prog.clone(), cancel.clone());
         std::thread::spawn(move || {
             for s in listener.incoming() {
                 let Ok(s) = s else { continue };
-                let (prog, tx) = (prog.clone(), tx.clone());
+                let (prog, tx, cancel) = (prog.clone(), tx.clone(), cancel.clone());
                 std::thread::spawn(move || {
                     let mut s = s;
-                    if let Err(e) = route(&mut s, &prog, &tx) {
+                    if let Err(e) = route(&mut s, &prog, &tx, &cancel) {
                         let _ = respond(&mut s, 500, &json!({"error": format!("{e:#}")}));
                     }
                 });
@@ -143,6 +151,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     eprintln!("buer-image: ready in {:.1}s on http://127.0.0.1:{port}", t.elapsed().as_secs_f64());
     for (mut s, v) in rx {
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let r = generate(&mut k, &v, &prog);
         prog.lock().unwrap().job = None;
         let _ = match r {
@@ -219,7 +228,7 @@ fn respond(s: &mut TcpStream, code: u16, v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn route(s: &mut TcpStream, prog: &Arc<Mutex<Progress>>, tx: &mpsc::Sender<(TcpStream, Value)>) -> Result<()> {
+fn route(s: &mut TcpStream, prog: &Arc<Mutex<Progress>>, tx: &mpsc::Sender<(TcpStream, Value)>, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
     s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut r = BufReader::new(s.try_clone()?);
     let mut head = String::new();
@@ -251,6 +260,14 @@ fn route(s: &mut TcpStream, prog: &Arc<Mutex<Progress>>, tx: &mpsc::Sender<(TcpS
         ("GET", "/progress") => {
             let v = prog.lock().unwrap().json();
             respond(s, 200, &v)
+        }
+        // Stop the image being made (at its next step); its /generate answers with an error.
+        ("POST", "/cancel") => {
+            let busy = prog.lock().unwrap().job.is_some();
+            if busy {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            respond(s, 200, &json!({"cancelled": busy}))
         }
         ("POST", "/generate") => {
             let v: Value = serde_json::from_slice(&body).context("JSON body")?;

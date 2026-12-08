@@ -571,6 +571,8 @@ pub struct Krea2 {
     pub low_memory: bool,
     /// Run the DiT's linear layers in int8 (W8A8): twice the matrix rate, half the memory.
     pub int8: bool,
+    /// Set from another thread to stop the current image at its next step.
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What one generation cost, in seconds.
@@ -610,7 +612,7 @@ pub fn find_snapshot() -> Option<PathBuf> {
 
 impl Krea2 {
     pub fn new(root: &Path) -> Result<Krea2> {
-        Ok(Krea2 { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false })
+        Ok(Krea2 { ops: Ops::new()?, root: root.to_path_buf(), te: None, tr: None, vae: None, low_memory: false, int8: false, cancel: Default::default() })
     }
 
     /// Load every part now (a server does this at start).
@@ -728,6 +730,9 @@ impl Krea2 {
         let out = gpu.buffer(n * 64 * 4);
         let mut ms = vec![];
         for step in 0..g.steps {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
             let (temb, tmod) = &times[step];
             {
                 let mm = mods.slice_mut::<f32>();

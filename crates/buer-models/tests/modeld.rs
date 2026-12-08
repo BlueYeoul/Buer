@@ -112,8 +112,8 @@ fn start(cfg: ModelsConfig) -> (Daemon, Arc<buer_models::Scheduler>) {
     std::fs::create_dir_all(&home).unwrap();
     let sched = cfg.build(&home, &|_| None);
     let (h2, c2) = (home.clone(), cfg.clone());
-    let extra: Handler = Arc::new(move |req: &Value, s: &Arc<buer_models::Scheduler>| match req["op"].as_str() {
-        Some("image") => Some(buer_models::image::generate(s, &c2, &h2, req)),
+    let extra: Handler = Arc::new(move |req: &Value, s: &Arc<buer_models::Scheduler>, cancel: &server::Cancel| match req["op"].as_str() {
+        Some("image") => Some(buer_models::image::generate(s, &c2, &h2, req, cancel)),
         _ => None,
     });
     let (s2, sock) = (sched.clone(), server::socket_path(&home));
@@ -221,6 +221,74 @@ fn llm_leases_and_image_jobs_share_the_budget() {
 #[test]
 fn a_second_modeld_refuses_to_start() {
     let (d, s) = start(ModelsConfig { budget_gb: Some(1.0), reserve_gb: 0.0, models: vec![] });
-    let e = server::serve(s, &server::socket_path(&d.home), Arc::new(|_: &Value, _: &Arc<buer_models::Scheduler>| None)).unwrap_err();
+    let e = server::serve(s, &server::socket_path(&d.home), Arc::new(|_: &Value, _: &Arc<buer_models::Scheduler>, _: &server::Cancel| None)).unwrap_err();
     assert!(e.to_string().contains("already serving"), "{e}");
+}
+
+/// Send one request on a raw connection and hang up after `wait` without reading the reply.
+fn send_and_hang_up(home: &Path, req: Value, wait: Duration) {
+    let mut s = std::os::unix::net::UnixStream::connect(server::socket_path(home)).unwrap();
+    writeln!(s, "{req}").unwrap();
+    std::thread::sleep(wait);
+}
+
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[test]
+fn a_client_that_hangs_up_cancels_its_request() {
+    let pl = free_port();
+    let dir = std::env::temp_dir().join(format!("buer-cancel-{}-{}", std::process::id(), free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("job.pid");
+    // A long one-shot "image" job that records its pid.
+    let job = ModelEntry {
+        name: "slow".into(),
+        kind: "image".into(),
+        enabled: true,
+        note: None,
+        policy: Policy { cost_mb: 100, transient: true, ..Policy::default() },
+        backend: BackendConfig::Command { cmd: vec!["/bin/sh".into(), "-c".into(), format!("echo $$ > {}; exec sleep 60", pidfile.display())], env: BTreeMap::new(), cwd: None },
+    };
+    let pi = free_port();
+    let cfg = ModelsConfig {
+        budget_gb: Some(1000.0 / 1024.0),
+        reserve_gb: 0.0,
+        models: vec![server_entry("llm", "llm", pl, 600, format!("http://127.0.0.1:{pl}/v1")), server_entry("img", "image", pi, 600, format!("http://127.0.0.1:{pi}")), job],
+    };
+    let (d, sched) = start(cfg);
+    let home = d.home.clone();
+
+    // 1. Waiting for memory: the LLM is leased, so the 600 MB image server cannot fit. The
+    //    client hangs up; the request leaves the queue instead of waiting out its 30 minutes.
+    let lease = server::lease_endpoint(&home, &format!("http://127.0.0.1:{pl}/v1"), Duration::from_secs(30)).unwrap().expect("served");
+    let h = {
+        let home = home.clone();
+        std::thread::spawn(move || send_and_hang_up(&home, json!({"op": "image", "model": "img", "prompt": "a red fox"}), Duration::from_millis(500)))
+    };
+    let t0 = Instant::now();
+    while sched.status()["waiting"] != 1 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.join().unwrap();
+    let t1 = Instant::now();
+    while sched.status()["waiting"] != 0 {
+        assert!(t1.elapsed() < Duration::from_secs(3), "still queued after the client hung up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sched.status()["log"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("gave up on img")));
+    assert_eq!(state(&home, "img")["state"], "unloaded");
+    drop(lease);
+
+    // 2. A running job: the client hangs up mid-job and the job's process is stopped.
+    send_and_hang_up(&home, json!({"op": "image", "model": "slow", "prompt": "a red fox"}), Duration::from_millis(800));
+    let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    let t2 = Instant::now();
+    while alive(pid) {
+        assert!(t2.elapsed() < Duration::from_secs(3), "the job outlived its client");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -405,12 +405,18 @@ impl Scheduler {
 
     /// Lease `name`, loading it (and making room) if needed. Waits up to `timeout`.
     pub fn acquire(self: &Arc<Self>, name: &str, timeout: Duration) -> Result<Lease> {
+        self.acquire_cancellable(name, timeout, None)
+    }
+
+    /// `acquire`, giving up (and freeing nothing more) once `cancel` is set: the client that
+    /// wanted the model went away.
+    pub fn acquire_cancellable(self: &Arc<Self>, name: &str, timeout: Duration, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Lease> {
         let deadline = Instant::now() + timeout;
         let mut g = self.lock();
         let ticket = g.next_ticket;
         g.next_ticket += 1;
         g.waiting.push_back(ticket);
-        let (mut g, result) = self.acquire_inner(g, name, ticket, deadline);
+        let (mut g, result) = self.acquire_inner(g, name, ticket, deadline, cancel);
         g.waiting.retain(|t| *t != ticket);
         self.cv.notify_all();
         drop(g);
@@ -420,8 +426,13 @@ impl Scheduler {
 
     /// The acquisition loop. The guard is passed by value so that unloading, loading and
     /// waiting can release the lock and take it back.
-    fn acquire_inner<'a>(&'a self, mut g: MutexGuard<'a, State>, name: &str, ticket: u64, deadline: Instant) -> (MutexGuard<'a, State>, Result<Option<String>>) {
+    fn acquire_inner<'a>(&'a self, mut g: MutexGuard<'a, State>, name: &str, ticket: u64, deadline: Instant, cancel: Option<&std::sync::atomic::AtomicBool>) -> (MutexGuard<'a, State>, Result<Option<String>>) {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         loop {
+            if cancelled() {
+                self.note(&mut g, format!("gave up on {name}: the request was cancelled"));
+                return (g, Err(anyhow::anyhow!("cancelled: the client went away")));
+            }
             let Some(i) = Self::idx(&g, name) else { return (g, Err(anyhow::anyhow!("unknown model `{name}`"))) };
             g = self.probe_external(g, i);
             let Some(i) = Self::idx(&g, name) else { continue };
@@ -496,7 +507,9 @@ impl Scheduler {
                 let msg = format!("timed out waiting for memory for `{name}`; busy: {}", if busy.is_empty() { "nothing (another load is in progress)".into() } else { busy.join(", ") });
                 return (g, Err(anyhow::anyhow!(msg)));
             }
-            g = self.cv.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            // With a cancel flag, wake up regularly to look at it.
+            let wait = if cancel.is_some() { (deadline - now).min(Duration::from_millis(250)) } else { deadline - now };
+            g = self.cv.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 

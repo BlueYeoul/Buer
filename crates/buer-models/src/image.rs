@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Handle `{"op":"image", "prompt":…, "model"?, "width"?, "height"?, "steps"?, "seed"?,
 /// "negative"?, "out"?, "timeout_secs"?, "job"?}`. With `job`, the job's progress can be read
 /// meanwhile with `{"op":"job","id":job}` (see [`progress_line`]).
-pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &Value) -> Result<Value> {
+pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &Value, cancel: &crate::server::Cancel) -> Result<Value> {
     let prompt = req["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("prompt is required")?;
     let enabled = sched.of_kind("image");
     let name = match req["model"].as_str() {
@@ -59,14 +59,14 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
 
     let t = Instant::now();
     let _progress = req["job"].as_str().map(|id| Watch::start(sched.clone(), id, &name, &entry.backend, num("steps", 0)));
-    let lease = sched.acquire(&name, Duration::from_secs(num("timeout_secs", 1800)))?;
+    let lease = sched.acquire_cancellable(&name, Duration::from_secs(num("timeout_secs", 1800)), Some(cancel))?;
     let waited = t.elapsed();
     let mut result = json!({"model": name});
     match &entry.backend {
         BackendConfig::Command { cmd, env, cwd } => {
             let args = fill(cmd, &vars);
             let log = home.join("logs").join(format!("{name}.log"));
-            let peak = run_job(&args, env, cwd.as_deref(), &log, Duration::from_secs(num("job_timeout_secs", 3600)))?;
+            let peak = run_job(&args, env, cwd.as_deref(), &log, Duration::from_secs(num("job_timeout_secs", 3600)), cancel)?;
             result["peak_mb"] = json!(peak / MB);
             if peak > entry.policy.cost_mb * MB + entry.policy.cost_mb * MB / 10 {
                 let msg = format!("{name} peaked at {} MB, above its cost_mb {}: raise cost_mb in models.json", peak / MB, entry.policy.cost_mb);
@@ -81,7 +81,19 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
                 "steps": num("steps", 20), "seed": vars[6].1.parse::<u64>().unwrap_or(0), "out": out,
             });
             let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(num("job_timeout_secs", 3600))).build();
-            let v: Value = agent.post(&format!("{ep}/generate")).send_json(body).with_context(|| format!("POST {ep}/generate"))?.into_json()?;
+            let (a2, url) = (agent.clone(), format!("{ep}/generate"));
+            let h = std::thread::spawn(move || -> Result<Value> { Ok(a2.post(&url).send_json(body).with_context(|| format!("POST {url}"))?.into_json()?) });
+            while !h.is_finished() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Stop the image at its next step; the server answers /generate with an error.
+                    let _ = agent.post(&format!("{ep}/cancel")).timeout(Duration::from_secs(5)).call();
+                    let _ = h.join();
+                    sched.record(format!("cancelled an image on {name}: the client went away"));
+                    bail!("cancelled: the client went away");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let v = h.join().map_err(|_| anyhow::anyhow!("the image request thread panicked"))??;
             if let Some(b) = v["image"].as_str() {
                 let b = b.split_once("base64,").map(|x| x.1).unwrap_or(b);
                 std::fs::write(&out, base64::engine::general_purpose::STANDARD.decode(b.trim())?)?;
@@ -215,7 +227,7 @@ pub fn dur(s: u64) -> String {
 }
 
 /// Run a job in its own process group, sampling the group's memory; returns the peak.
-fn run_job(args: &[String], env: &std::collections::BTreeMap<String, String>, cwd: Option<&Path>, log: &Path, timeout: Duration) -> Result<u64> {
+fn run_job(args: &[String], env: &std::collections::BTreeMap<String, String>, cwd: Option<&Path>, log: &Path, timeout: Duration, cancel: &crate::server::Cancel) -> Result<u64> {
     let (prog, rest) = args.split_first().context("empty command")?;
     if let Some(d) = log.parent() {
         std::fs::create_dir_all(d)?;
@@ -250,6 +262,11 @@ fn run_job(args: &[String], env: &std::collections::BTreeMap<String, String>, cw
         let now = if tick % 10 == 0 { group_pids(pg).iter().filter_map(|p| mem::usage(*p)).sum() } else { mem::usage(pg).unwrap_or(0) };
         peak = peak.max(now);
         tick += 1;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = Command::new("kill").args(["-TERM", &format!("-{pg}")]).status();
+            let _ = child.wait();
+            bail!("cancelled: the client went away");
+        }
         if t.elapsed() > timeout {
             let _ = Command::new("kill").args(["-KILL", &format!("-{pg}")]).status();
             let _ = child.wait();
