@@ -61,7 +61,11 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
     let _progress = req["job"].as_str().map(|id| Watch::start(sched.clone(), id, &name, &entry.backend, num("steps", 0)));
     let lease = sched.acquire_cancellable(&name, Duration::from_secs(num("timeout_secs", 1800)), Some(cancel))?;
     let waited = t.elapsed();
-    let mut result = json!({"model": name});
+    let seed: u64 = vars[6].1.parse().unwrap_or(0);
+    let mut result = json!({"model": name, "prompt": prompt, "seed": seed, "width": num("width", 1024), "height": num("height", 1024)});
+    if let Some(n) = req["negative"].as_str().filter(|n| !n.trim().is_empty()) {
+        result["negative"] = json!(n);
+    }
     match &entry.backend {
         BackendConfig::Command { cmd, env, cwd } => {
             let args = fill(cmd, &vars);
@@ -94,6 +98,12 @@ pub fn generate(sched: &Arc<Scheduler>, cfg: &ModelsConfig, home: &Path, req: &V
                 std::thread::sleep(Duration::from_millis(100));
             }
             let v = h.join().map_err(|_| anyhow::anyhow!("the image request thread panicked"))??;
+            // What the server actually used (it rounds sizes and picks its default steps).
+            for k in ["width", "height", "steps"] {
+                if let Some(x) = v[k].as_u64() {
+                    result[k] = json!(x);
+                }
+            }
             if let Some(b) = v["image"].as_str() {
                 let b = b.split_once("base64,").map(|x| x.1).unwrap_or(b);
                 std::fs::write(&out, base64::engine::general_purpose::STANDARD.decode(b.trim())?)?;

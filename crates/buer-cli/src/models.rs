@@ -271,6 +271,11 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
             }
             let r = r?;
             println!("{}  ({}, {} s{})", r["path"].as_str().unwrap_or(""), r["model"].as_str().unwrap_or(""), r["seconds"], r["peak_mb"].as_u64().map(|p| format!(", peak {}", gb(p))).unwrap_or_default());
+            println!("prompt: {}", r["prompt"].as_str().unwrap_or(""));
+            if let Some(n) = r["negative"].as_str() {
+                println!("negative: {n}");
+            }
+            println!("seed {} · {}×{}{}", r["seed"], r["width"], r["height"], r["steps"].as_u64().map(|s| format!(" · {s} steps")).unwrap_or_default());
             if let Some(w) = r["warning"].as_str() {
                 println!("note: {w}");
             }

@@ -221,6 +221,36 @@ fn mime(name: &str) -> &'static str {
 }
 
 /// Split at line breaks (or hard-wrap long lines), keeping code fences balanced per part.
+/// What an image job will draw, for the channel: the model and size, then the prompt (and
+/// what to avoid) as Markdown block quotes.
+fn image_prompt_message(args: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(args).ok()?;
+    let prompt = v["prompt"].as_str().filter(|p| !p.trim().is_empty())?;
+    let quote = |t: &str| -> String {
+        let t: String = t.chars().take(1500).collect();
+        t.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")
+    };
+    let mut head = "🎨 이 프롬프트로 그릴게요".to_string();
+    let mut meta = vec![];
+    if let Some(m) = v["model"].as_str() {
+        meta.push(format!("**{m}**"));
+    }
+    if let (Some(w), Some(h)) = (v["width"].as_u64(), v["height"].as_u64()) {
+        meta.push(format!("{w}×{h}"));
+    }
+    if let Some(s) = v["seed"].as_u64() {
+        meta.push(format!("seed {s}"));
+    }
+    if !meta.is_empty() {
+        head.push_str(&format!(" ({})", meta.join(" · ")));
+    }
+    let mut msg = format!("{head}\n{}", quote(prompt));
+    if let Some(n) = v["negative"].as_str().filter(|n| !n.trim().is_empty()) {
+        msg.push_str(&format!("\n제외:\n{}", quote(n)));
+    }
+    Some(msg)
+}
+
 /// `49초`, `1분 10초`.
 fn korean_dur(s: u64) -> String {
     match (s / 60, s % 60) {
@@ -525,8 +555,13 @@ impl Bot {
             let said = Arc::new(Mutex::new(String::new()));
             let (rest, ch) = (bot.rest.clone(), channel.to_string());
             let sink: tools::EventSink = Arc::new(move |_: &str, e: Event| match e {
-                Event::ToolStart { name, .. } => {
+                Event::ToolStart { name, args } => {
                     said.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    if name == "generate_image" {
+                        if let Some(text) = image_prompt_message(&args) {
+                            let _ = rest.send(&ch, &text);
+                        }
+                    }
                     l2.lock().unwrap_or_else(|e| e.into_inner()).push(name);
                 }
                 Event::ToolStatus(v) => {
@@ -764,6 +799,14 @@ pub fn notify(cfg: &Config, title: &str, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_prompt_is_quoted() {
+        let m = image_prompt_message(r#"{"prompt":"a fox in snow\nat night","model":"qwen-image","width":1024,"height":768,"negative":"blur"}"#).unwrap();
+        assert_eq!(m, "🎨 이 프롬프트로 그릴게요 (**qwen-image** · 1024×768)\n> a fox in snow\n> at night\n제외:\n> blur");
+        assert_eq!(image_prompt_message(r#"{"prompt":"cat"}"#).unwrap(), "🎨 이 프롬프트로 그릴게요\n> cat");
+        assert!(image_prompt_message(r#"{"prompt":" "}"#).is_none());
+    }
 
     #[test]
     fn splits_long_text_and_keeps_fences() {

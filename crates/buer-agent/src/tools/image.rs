@@ -17,7 +17,7 @@ impl Tool for GenerateImage {
     fn description(&self) -> String {
         let names: Vec<&str> = self.models.iter().map(|m| m.0.as_str()).collect();
         format!(
-            "Generate an image from a text prompt with a local image model ({}; the first is the default). It can take minutes: the scheduler may first unload idle models to make room. Returns the saved PNG path; share it with send_file when talking on Discord.",
+            "Generate an image from a text prompt with a local image model ({}; the first is the default). It can take minutes: the scheduler may first unload idle models to make room. Returns the saved PNG path, the prompt and the seed; share the image with send_file when talking on Discord.",
             names.join(", ")
         )
     }
@@ -51,6 +51,11 @@ impl Tool for GenerateImage {
             text.push_str(&format!(", after waiting {} s for memory", r["waited_seconds"]));
         }
         text.push(')');
+        text.push_str(&format!("\nPrompt: {}", r["prompt"].as_str().unwrap_or("")));
+        if let Some(n) = r["negative"].as_str() {
+            text.push_str(&format!("\nNegative: {n}"));
+        }
+        text.push_str(&format!("\nSeed {} · {}×{}{}", r["seed"], r["width"], r["height"], r["steps"].as_u64().map(|s| format!(" · {s} steps")).unwrap_or_default()));
         Ok(ToolOutput::text(text))
     }
 }

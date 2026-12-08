@@ -926,7 +926,18 @@ impl Ui {
                     Self::out(&mut st, &s);
                 } else {
                     let room = cols.saturating_sub(str_width(&name) + 6);
-                    let s = format!("\n{} {}  {}\n", self.accent("●"), self.bold(&name), self.dim(&clip(&brief.replace('\n', " ↵ "), room)));
+                    let mut s = format!("\n{} {}  {}\n", self.accent("●"), self.bold(&name), self.dim(&clip(&brief.replace('\n', " ↵ "), room)));
+                    // An image prompt is worth reading whole: quote it under the header.
+                    if name == "generate_image" {
+                        let v: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+                        for (label, key) in [("", "prompt"), ("not: ", "negative")] {
+                            if let Some(p) = v[key].as_str().filter(|p| !p.trim().is_empty()) {
+                                for line in wrap(&format!("{label}{p}"), cols.saturating_sub(6).max(20)) {
+                                    s.push_str(&format!("  {} {}\n", self.dim("▏"), self.dim(&line)));
+                                }
+                            }
+                        }
+                    }
                     Self::out(&mut st, &s);
                     st.briefs.push((name.clone(), brief));
                 }
@@ -1185,6 +1196,34 @@ pub fn human(n: u64) -> String {
 }
 
 /// One line saying what a tool call does: its command, path, query or task.
+/// Wrap text to `cols` display columns (wide characters count two), keeping line breaks.
+pub fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let mut out = vec![];
+    for para in text.lines() {
+        let (mut line, mut w) = (String::new(), 0);
+        for word in para.split_inclusive(' ') {
+            let ww = str_width(word);
+            if w + ww > cols && !line.is_empty() {
+                out.push(line.trim_end().to_string());
+                line.clear();
+                w = 0;
+            }
+            // A single word longer than a line is split by characters.
+            for ch in word.chars() {
+                let cw = str_width(&ch.to_string());
+                if w + cw > cols {
+                    out.push(std::mem::take(&mut line));
+                    w = 0;
+                }
+                line.push(ch);
+                w += cw;
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out
+}
+
 pub fn brief(name: &str, args: &str) -> String {
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     for k in ["command", "code", "path", "file", "url", "query", "pattern", "description", "goal", "prompt", "text", "name"] {
@@ -1352,6 +1391,14 @@ mod tests {
     #[test]
     fn markdown_strips_escapes() {
         assert!(!md("evil \x1b]0;title\x07 text").contains('\x1b'));
+    }
+
+    #[test]
+    fn wraps() {
+        assert_eq!(wrap("a cat under a red umbrella", 12), ["a cat under", "a red", "umbrella"]);
+        assert_eq!(wrap("서울 골목의 고양이", 10), ["서울", "골목의", "고양이"]);
+        assert_eq!(wrap("가나다라마바사", 6), ["가나다", "라마바", "사"]);
+        assert_eq!(wrap("one\ntwo", 80), ["one", "two"]);
     }
 
     #[test]
