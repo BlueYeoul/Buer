@@ -288,6 +288,8 @@ struct Partial {
     max_release: i64,
     released: AtomicI64,
     managed: bool,
+    /// Answer release with the total released so far, as fastqwen does.
+    reports_total: bool,
 }
 
 impl Backend for Partial {
@@ -312,7 +314,7 @@ impl Backend for Partial {
         self.released.fetch_add(n, Ordering::SeqCst);
         self.w.resident.fetch_sub(n, Ordering::SeqCst);
         self.w.log.lock().unwrap().push(format!("release {} MB", n / MB as i64));
-        Ok(n as u64)
+        Ok(if self.reports_total { self.released.load(Ordering::SeqCst) as u64 } else { n as u64 })
     }
     fn restore(&self) -> Result<()> {
         let n = self.released.swap(0, Ordering::SeqCst);
@@ -327,7 +329,7 @@ impl Backend for Partial {
 }
 
 fn add_partial(s: &Scheduler, w: &Arc<World>, gb: u64, releasable_gb: u64) -> Arc<Partial> {
-    let part = Arc::new(Partial { w: w.clone(), max_release: (releasable_gb * GB) as i64, released: AtomicI64::new(0), managed: false });
+    let part = Arc::new(Partial { w: w.clone(), max_release: (releasable_gb * GB) as i64, released: AtomicI64::new(0), managed: false, reports_total: false });
     w.resident.fetch_add((gb * GB) as i64, Ordering::SeqCst);
     s.register("llm", "llm", Policy { cost_mb: gb * 1024, priority: 10, ..p() }, part.clone());
     part
@@ -376,4 +378,21 @@ fn a_restore_by_someone_else_is_noticed() {
     llm.restore().unwrap(); // another client's request restored it
     s.tick();
     assert_eq!(s.status()["used_mb"].as_u64().unwrap(), 8 * 1024);
+}
+
+#[test]
+fn a_backend_reporting_its_total_does_not_make_release_loop() {
+    // System memory stays low (something outside Buer holds it): after the one release that
+    // frees memory, a repeat that frees nothing must count as exhausted, not as progress.
+    let (s, w) = setup(20);
+    let part = Arc::new(Partial { w: w.clone(), max_release: (3 * GB) as i64, released: AtomicI64::new(0), managed: false, reports_total: true });
+    w.resident.fetch_add((8 * GB) as i64, Ordering::SeqCst);
+    s.register("llm", "llm", Policy { cost_mb: 8 * 1024, priority: 10, ..p() }, part);
+    add(&s, &w, "img", 4, p());
+    w.avail.store(GB, Ordering::SeqCst);
+    let e = s.acquire("img", Duration::from_millis(400)).err().map(|e| e.to_string());
+    let releases = log(&w).iter().filter(|x| x.starts_with("release")).count();
+    assert!(releases <= 2, "{releases} release calls: {:?}", &log(&w)[..log(&w).len().min(6)]);
+    // Unmanaged LLM, nothing else to free: the request fits the budget and loads anyway.
+    assert!(e.is_none() || e.as_deref().unwrap().contains("timed out"), "{e:?}");
 }

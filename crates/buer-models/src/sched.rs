@@ -304,17 +304,24 @@ impl Scheduler {
         self.note(&mut g, format!("release {} MB of {name}: {why}", bytes / MB));
         drop(g);
         let t = Instant::now();
-        let r = backend.release(bytes);
+        // fastqwen answers with its total released bytes, so what this call freed is the
+        // difference; a call that frees nothing means nothing is left (a full unload is next),
+        // instead of asking again forever.
+        let before = backend.released();
+        let r = backend.release(bytes).map(|n| match before {
+            Some(b) => (n.saturating_sub(b), Some(n)),
+            None => (n, None),
+        });
         let mut g = self.lock();
         if let Some(i) = Self::idx(&g, &name) {
             g.models[i].state = St::Loaded;
             let msg = match r {
-                Ok(0) => {
+                Ok((n, _)) if n < MB => {
                     g.models[i].exhausted = true;
                     format!("{name}: nothing left to release")
                 }
-                Ok(n) => {
-                    g.models[i].released += n;
+                Ok((n, total)) => {
+                    g.models[i].released = total.unwrap_or(g.models[i].released + n);
                     format!("released {} MB of {name} in {} ms", n / MB, t.elapsed().as_millis())
                 }
                 Err(err) => {

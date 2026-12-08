@@ -150,6 +150,21 @@ impl Backend for Server {
             bail!("something else already answers at {}; set adopt to take it over", self.health_url);
         }
         let (prog, args) = self.cmd.split_first().context("empty server command")?;
+        // A server we started earlier (before modeld restarted) that is still loading:
+        // wait for it instead of starting a second copy next to it.
+        if let Some(pg) = self.recorded_group() {
+            let deadline = Instant::now() + self.ready_timeout;
+            while mem::pid_alive(pg) && Instant::now() < deadline {
+                if http_ok(&self.health_url, Duration::from_secs(2)) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if mem::pid_alive(pg) {
+                kill(-pg, "-KILL");
+                bail!("{prog} (started earlier, process group {pg}) did not become ready within {} s", self.ready_timeout.as_secs());
+            }
+        }
         let mut c = Command::new(prog);
         c.args(args).stdin(Stdio::null()).process_group(0);
         for (k, v) in &self.env {
@@ -168,6 +183,12 @@ impl Backend for Server {
             }
         }
         let mut child = c.spawn().with_context(|| format!("start {prog}"))?;
+        // Record the process group at once, so a modeld restarted while this loads finds it
+        // (and adopts or stops it) rather than leaving it running unaccounted.
+        if let Some(p) = &self.pidfile {
+            let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new("/")));
+            let _ = std::fs::write(p, child.id().to_string());
+        }
         let deadline = Instant::now() + self.ready_timeout;
         loop {
             if let Ok(Some(st)) = child.try_wait() {
@@ -179,13 +200,12 @@ impl Backend for Server {
             if Instant::now() > deadline {
                 kill(-(child.id() as i32), "-KILL");
                 let _ = child.wait();
+                if let Some(p) = &self.pidfile {
+                    let _ = std::fs::remove_file(p);
+                }
                 bail!("{prog} did not become ready within {} s", self.ready_timeout.as_secs());
             }
             std::thread::sleep(Duration::from_millis(250));
-        }
-        if let Some(p) = &self.pidfile {
-            let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new("/")));
-            let _ = std::fs::write(p, child.id().to_string());
         }
         *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         Ok(())
