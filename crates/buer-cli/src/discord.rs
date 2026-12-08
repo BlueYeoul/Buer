@@ -221,6 +221,15 @@ fn mime(name: &str) -> &'static str {
 }
 
 /// Split at line breaks (or hard-wrap long lines), keeping code fences balanced per part.
+/// `/free` → Some(true), `/unfree` → Some(false) (also with `!`, any case).
+fn free_command(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "/free" | "!free" => Some(true),
+        "/unfree" | "!unfree" => Some(false),
+        _ => None,
+    }
+}
+
 /// What an image job will draw, for the channel: the model and size, then the prompt (and
 /// what to avoid) as Markdown block quotes.
 fn image_prompt_message(args: &str) -> Option<String> {
@@ -306,6 +315,8 @@ struct Bot {
     /// Channel → the approval prompt waiting for an answer (approvals in a channel are serial).
     pending: Mutex<HashMap<String, Sender<String>>>,
     workers: Mutex<HashMap<String, Worker>>,
+    /// Guild channels answered without a mention (`/free` there, or `buer discord free`).
+    free: Mutex<Vec<String>>,
     refused: Mutex<HashMap<String, Instant>>,
 }
 
@@ -362,7 +373,8 @@ pub fn run_bot(cfg: Config) -> Result<()> {
     let me = rest.me().context("check the bot token")?;
     let bot_id = me["id"].as_str().context("bot id")?.to_string();
     eprintln!("buer discord: logged in as {} ({bot_id}); owners {:?}", me["username"].as_str().unwrap_or("?"), cfg.discord.allowed_users);
-    let bot = Arc::new(Bot { voice: Voice::new(cfg.clone()), cfg, rest, bot_id, pending: Mutex::default(), workers: Mutex::default(), refused: Mutex::default() });
+    let cfg_free = cfg.discord.free_channels.clone();
+    let bot = Arc::new(Bot { voice: Voice::new(cfg.clone()), cfg, rest, bot_id, pending: Mutex::default(), workers: Mutex::default(), free: Mutex::new(cfg_free), refused: Mutex::default() });
     let mut resume: Option<Resume> = None;
     let mut backoff = 1u64;
     loop {
@@ -531,7 +543,7 @@ impl Bot {
         let Some(channel) = d["channel_id"].as_str() else { return };
         let dm = d["guild_id"].is_null();
         let mentioned = d["mentions"].as_array().is_some_and(|m| m.iter().any(|u| u["id"].as_str() == Some(&self.bot_id)));
-        let free = self.cfg.discord.free_channels.iter().any(|c| c == channel);
+        let free = self.free.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == channel);
         if !(dm || mentioned || free) {
             return;
         }
@@ -545,6 +557,26 @@ impl Bot {
             return;
         }
         let text = d["content"].as_str().unwrap_or_default().replace(&format!("<@{}>", self.bot_id), "").replace(&format!("<@!{}>", self.bot_id), "").trim().to_string();
+        // `/free` or `/unfree` in a channel: answer it without mentions, or only with them.
+        if let Some(add) = free_command(&text) {
+            let msg = if dm {
+                "DM에서는 원래 태그 없이 답해요.".to_string()
+            } else {
+                match crate::edit_discord_config(&self.cfg, |d| crate::list_edit(d, "free_channels", channel, add)) {
+                    Ok(()) => {
+                        let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
+                        f.retain(|c| c != channel);
+                        if add {
+                            f.push(channel.to_string());
+                        }
+                        if add { "이제 이 채널에서는 태그 없이 모든 메시지에 답할게요. (되돌리기: `@봇 /unfree`)" } else { "이제 이 채널에서는 태그한 메시지에만 답할게요." }.to_string()
+                    }
+                    Err(e) => format!("⚠️ 설정을 저장하지 못했어요: {e:#}"),
+                }
+            };
+            let _ = self.rest.send(channel, &msg);
+            return;
+        }
         // An answer to a waiting approval prompt.
         if let Some(tx) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(channel) {
             let _ = tx.send(text);
@@ -846,6 +878,13 @@ pub fn notify(cfg: &Config, title: &str, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_commands() {
+        assert_eq!(free_command(" /free "), Some(true));
+        assert_eq!(free_command("!UNFREE"), Some(false));
+        assert_eq!(free_command("/free please"), None);
+    }
 
     #[test]
     fn piled_up_messages_merge_in_order() {

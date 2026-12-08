@@ -559,6 +559,7 @@ const DISCORD_HELP: &str = "buer discord — talk to Buer from Discord
   buer discord allow USER_ID   let this Discord user give instructions (your own ID)
   buer discord deny USER_ID    remove a user
   buer discord free CHANNEL_ID answer every message in this server channel, not only mentions
+                               (or type `@bot /free` in the channel; `/unfree` undoes it)
   buer discord notify CHANNEL_ID|off   post scheduled-job results to this channel
   buer discord status          show the bot account, invite link and settings
 
@@ -684,7 +685,7 @@ fn discord_setup(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn edit_discord_config(cfg: &Config, f: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
+pub(crate) fn edit_discord_config(cfg: &Config, f: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
     let path = cfg.home.join("config.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     if !v["discord"].is_object() {
@@ -695,7 +696,7 @@ fn edit_discord_config(cfg: &Config, f: impl FnOnce(&mut serde_json::Value)) -> 
     Ok(())
 }
 
-fn list_edit(v: &mut serde_json::Value, key: &str, id: &str, add: bool) {
+pub(crate) fn list_edit(v: &mut serde_json::Value, key: &str, id: &str, add: bool) {
     let mut list: Vec<String> = v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     list.retain(|x| x != id);
     if add {

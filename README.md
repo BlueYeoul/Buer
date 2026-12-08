@@ -148,7 +148,7 @@ until Message Content Intent is on. Then it opens the invite page and starts the
 background. The manual steps still work: `pbpaste | buer discord token`,
 `buer discord allow <user ID>`, and `buer discord` in the foreground.
 
-- **Owner only.** Buer acts only for allowed user IDs and refuses everyone else. In servers it answers when mentioned, or anywhere in channels added with `buer discord free`. DMs always work.
+- **Owner only.** Buer acts only for allowed user IDs and refuses everyone else. In servers it answers when mentioned, or to every message in channels added with `@bot /free` in the channel itself (`/unfree` undoes it) or `buer discord free ID`. DMs always work. A message sent while Buer is still answering stops that answer, and the two are answered together.
 - **One conversation per channel.** Each channel keeps its own session; `/new` starts over.
 - **Approvals in the channel.** Risky commands are put to the owner in the channel; reply `yes` or `no` within 5 minutes.
 - **Attachments.** Images go to the model. Other files are saved in the workspace for the agent to read.
