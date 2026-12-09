@@ -98,6 +98,10 @@ enum St {
     Unloading,
 }
 
+/// A model meant to stay up is restarted after a crash at most this many times per window.
+const MAX_RESTARTS: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(600);
+
 struct Entry {
     name: String,
     kind: String,
@@ -117,6 +121,9 @@ struct Entry {
     released: u64,
     /// The last partial unload freed nothing: only a full unload can free more.
     exhausted: bool,
+    /// When Buer restarted it after a crash (recent ones only), to give up on a crash loop.
+    restarts: Vec<Instant>,
+    crashes: u64,
 }
 
 impl Entry {
@@ -244,6 +251,8 @@ impl Scheduler {
             stuck: false,
             released: 0,
             exhausted: false,
+            restarts: vec![],
+            crashes: 0,
         });
     }
 
@@ -591,8 +600,9 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Housekeeping: refresh external state and sizes, unload idle models, relieve pressure.
-    pub fn tick(&self) {
+    /// Housekeeping: refresh external state and sizes, notice crashes (and restart a model
+    /// that is meant to stay up), unload idle models, relieve pressure.
+    pub fn tick(self: &Arc<Self>) {
         // Probe every model (a managed server may have crashed, an external one may have
         // been started or stopped) without holding the lock.
         let backends: Vec<(String, Arc<dyn Backend>)> = self.lock().models.iter().map(|e| (e.name.clone(), e.backend.clone())).collect();
@@ -605,9 +615,32 @@ impl Scheduler {
             })
             .collect();
         let mut g = self.lock();
+        let mut restart = vec![];
         for (n, up, size, rel) in seen {
             if let Some(i) = Self::idx(&g, &n) {
+                let e = &g.models[i];
+                let crashed = up == Some(false) && e.state == St::Loaded && e.leases == 0 && e.backend.managed();
+                let keep_up = e.policy.idle_secs == 0 || e.policy.pinned;
                 Self::apply_probe(&mut g.models[i], up, size, rel);
+                if crashed {
+                    let now = Instant::now();
+                    let e = &mut g.models[i];
+                    e.crashes += 1;
+                    e.released = 0;
+                    e.exhausted = false;
+                    e.restarts.retain(|t| now.duration_since(*t) < CRASH_WINDOW);
+                    let msg = if !keep_up {
+                        format!("{n} stopped unexpectedly; it starts again on the next request")
+                    } else if e.restarts.len() >= MAX_RESTARTS {
+                        format!("{n} stopped unexpectedly again ({MAX_RESTARTS} restarts in {} min): not restarting it; it starts again on the next request", CRASH_WINDOW.as_secs() / 60)
+                    } else {
+                        e.restarts.push(now);
+                        restart.push(n.clone());
+                        format!("{n} stopped unexpectedly: restarting it")
+                    };
+                    e.error = Some(msg.clone());
+                    self.note(&mut g, msg);
+                }
             }
         }
         loop {
@@ -629,6 +662,18 @@ impl Scheduler {
                 Some(v) => g = self.make_room(g, v, self.reserve - avail, "system memory pressure"),
                 None => break,
             }
+        }
+        drop(g);
+        for n in restart {
+            let s = self.clone();
+            std::thread::Builder::new()
+                .name(format!("buer-models-restart-{n}"))
+                .spawn(move || {
+                    if let Err(e) = s.preload(&n, Duration::from_secs(900)) {
+                        s.record(format!("restart of {n} failed: {e:#}"));
+                    }
+                })
+                .expect("spawn restart");
         }
     }
 
@@ -667,7 +712,7 @@ impl Scheduler {
                     "leases": e.leases, "cost_mb": e.cost() / MB, "estimate_mb": e.policy.cost_mb, "released_mb": e.released / MB, "partial": e.backend.can_release(), "measured_mb": e.measured.map(|m| m / MB),
                     "priority": e.policy.priority, "pinned": e.policy.pinned, "transient": e.policy.transient,
                     "managed": e.backend.managed(), "idle_s": now.duration_since(e.last_used).as_secs(),
-                    "loads": e.loads, "evictions": e.evictions, "load_ms": e.load_ms, "error": e.error,
+                    "loads": e.loads, "evictions": e.evictions, "crashes": e.crashes, "load_ms": e.load_ms, "error": e.error,
                     "endpoint": if e.state == St::Loaded { e.backend.endpoint() } else { None },
                 })
             })

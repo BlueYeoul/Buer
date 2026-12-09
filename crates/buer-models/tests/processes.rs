@@ -210,3 +210,33 @@ fn a_restarted_scheduler_takes_back_its_server() {
     wait_until("the old server to stop", || !mem::pid_alive(pid));
     assert!(!pidfile.exists());
 }
+
+#[test]
+fn an_always_on_server_that_crashes_is_restarted_until_it_crash_loops() {
+    let port = free_port();
+    let s = Scheduler::new(1000 * MB, 0, Box::new(MacMemory));
+    s.register("main", "llm", Policy { cost_mb: 100, idle_secs: 0, ..Policy::default() }, server(port, 100));
+    s.preload("main", Duration::from_secs(30)).unwrap();
+    for round in 1..=4 {
+        let pid = listener_pid(port).unwrap();
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        wait_until("the server to die", || !mem::pid_alive(pid));
+        s.tick();
+        let st = s.status();
+        assert_eq!(model(&st, "main")["crashes"], round);
+        if round <= 3 {
+            // Restarted in the background, without anyone asking for it.
+            wait_until("the restart", || up(port) && model(&s.status(), "main")["state"] == "loaded");
+            assert_ne!(listener_pid(port), Some(pid));
+        } else {
+            // A fourth crash within ten minutes: left down (it still starts on demand).
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!up(port), "a crash-looping server is not restarted by itself");
+            assert_eq!(model(&st, "main")["state"], "unloaded");
+            assert!(model(&st, "main")["error"].as_str().unwrap().contains("not restarting"));
+        }
+    }
+    drop(s.acquire("main", Duration::from_secs(30)).unwrap());
+    assert!(up(port));
+    s.unload("main").unwrap();
+}

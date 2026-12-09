@@ -336,6 +336,24 @@ fn manage(cfg: &Config, name: &str) -> Result<()> {
     };
     let out = std::process::Command::new("pgrep").args(["-f", &pat]).output()?;
     let pids: Vec<i32> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+    // Not running, but install.sh put fastqwen and its weights in place: use those.
+    if pids.is_empty() && pat.contains("fastqwen") {
+        if let Some((bin, model)) = buer_models::config::fastqwen_install(&cfg.home) {
+            let base = match &e.backend {
+                BackendConfig::External { endpoint, health_url, .. } => endpoint.clone().or_else(|| health_url.clone()).unwrap_or_default().trim_end_matches("/models").to_string(),
+                BackendConfig::Fastqwen { url, .. } => url.clone(),
+                _ => String::new(),
+            };
+            let base = if base.is_empty() { cfg.model.base_url.clone() } else { base };
+            *e = buer_models::config::managed_fastqwen(&bin, &model, &base);
+            mc.save(&cfg.home)?;
+            println!("{name} is now managed: Buer starts {} with {}, and restarts it if it crashes", bin.display(), model.display());
+            if running(cfg) {
+                println!("restart modeld (`buer daemon` / `buer models serve`) to apply");
+            }
+            return Ok(());
+        }
+    }
     let pid = match pids[..] {
         [p] => p,
         [] => bail!("`{name}` is not running; start it once by hand so Buer can copy its command line"),

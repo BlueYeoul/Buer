@@ -153,6 +153,44 @@ pub fn image_engine_weights(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// fastqwen installed by install.sh (`~/.buer/bin/fastqwen`) and its weights: the first of
+/// `$FASTQWEN_MODEL`, `~/.buer/models/Qwen4-35B-A3B-FP8` and `~/Models/Qwen4-35B-A3B-FP8`
+/// that holds a config.json.
+pub fn fastqwen_install(home: &Path) -> Option<(PathBuf, PathBuf)> {
+    let bin = home.join("bin/fastqwen");
+    if !bin.is_file() {
+        return None;
+    }
+    let user = std::env::var_os("HOME").map(PathBuf::from)?;
+    let model = std::env::var_os("FASTQWEN_MODEL")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([home.join("models/Qwen4-35B-A3B-FP8"), user.join("Models/Qwen4-35B-A3B-FP8")])
+        .find(|d| d.join("config.json").is_file())?;
+    Some((bin, model))
+}
+
+/// The managed qwen entry: modeld starts fastqwen, releases its deepest layers when memory
+/// is short, stops it only if that is not enough, and restarts it if it crashes.
+pub fn managed_fastqwen(bin: &Path, model: &Path, base: &str) -> ModelEntry {
+    let url = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
+    let port = url.rsplit(':').next().filter(|p| p.chars().all(|c| c.is_ascii_digit())).unwrap_or("23546").to_string();
+    ModelEntry {
+        name: "qwen".into(),
+        kind: "llm".into(),
+        enabled: true,
+        note: Some("Main LLM (fastqwen, installed by install.sh). Buer starts it, releases its deepest layers when memory is needed (restored on the next request), stops it only if that is not enough, and restarts it if it crashes.".into()),
+        policy: Policy { cost_mb: 40_000, priority: 10, idle_secs: 0, pinned: false, transient: false },
+        backend: BackendConfig::Fastqwen {
+            url,
+            keep_layers: default_keep(),
+            drop: false,
+            cmd: Some(vec![bin.display().to_string(), "serve".into(), "-m".into(), model.display().to_string(), "--draft".into(), "mtp".into(), "--port".into(), port, "--pin-weights".into()]),
+            cwd: None,
+        },
+    }
+}
+
 pub fn lfm_socket() -> PathBuf {
     if let Some(p) = std::env::var_os("LFM_SOCKET_PATH") {
         return PathBuf::from(p);
@@ -167,13 +205,23 @@ impl ModelsConfig {
     /// Defaults for this machine: the local Qwen server (observed), the lfm daemon, the
     /// built-in voice engines, and disabled templates for image models.
     pub fn defaults(llm_base: &str) -> ModelsConfig {
+        Self::defaults_in(llm_base, None)
+    }
+
+    /// Defaults; with `home`, a fastqwen that install.sh put there (and its weights) becomes
+    /// a model Buer starts itself, unless a server already answers at `llm_base`.
+    pub fn defaults_in(llm_base: &str, home: Option<&Path>) -> ModelsConfig {
         let base = llm_base.trim_end_matches('/');
         let p = |cost_mb, priority, idle_secs| Policy { cost_mb, priority, idle_secs, pinned: false, transient: false };
+        let running = Fastqwen::supported(base.trim_end_matches("/v1"));
+        let installed = if running { None } else { home.and_then(fastqwen_install) };
         ModelsConfig {
             budget_gb: None,
             reserve_gb: default_reserve(),
             models: vec![
-                if Fastqwen::supported(base.trim_end_matches("/v1")) {
+                if let Some((bin, model)) = installed {
+                    managed_fastqwen(&bin, &model, base)
+                } else if running {
                     ModelEntry {
                         name: "qwen".into(),
                         kind: "llm".into(),
@@ -237,7 +285,7 @@ impl ModelsConfig {
         if path.exists() {
             return serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("parse {}", path.display()));
         }
-        let c = ModelsConfig::defaults(llm_base);
+        let c = ModelsConfig::defaults_in(llm_base, Some(home));
         std::fs::create_dir_all(home)?;
         std::fs::write(&path, serde_json::to_string_pretty(&c)?)?;
         Ok(c)
@@ -323,4 +371,34 @@ pub fn fill(cmd: &[String], vars: &[(&str, String)]) -> Vec<String> {
             a
         })
         .collect()
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    #[test]
+    fn an_installed_fastqwen_becomes_a_managed_model() {
+        let home = std::env::temp_dir().join(format!("buer-fq-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let base = "http://127.0.0.1:9/v1"; // nothing answers here
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("bin/fastqwen"), "").unwrap();
+        let model = home.join("models/Qwen4-35B-A3B-FP8");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("config.json"), "{}").unwrap();
+        let c = ModelsConfig::defaults_in(base, Some(&home));
+        let q = &c.models[0];
+        assert_eq!((q.name.as_str(), q.policy.idle_secs), ("qwen", 0), "always on, so a crash is restarted");
+        match &q.backend {
+            BackendConfig::Fastqwen { url, cmd: Some(cmd), .. } => {
+                assert_eq!(url, "http://127.0.0.1:9");
+                assert_eq!(cmd[0], home.join("bin/fastqwen").display().to_string());
+                assert!(cmd.windows(2).any(|w| w[0] == "-m" && w[1] == model.display().to_string()));
+                assert!(cmd.windows(2).any(|w| w[0] == "--port" && w[1] == "9"));
+            }
+            b => panic!("expected a managed fastqwen, got {b:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

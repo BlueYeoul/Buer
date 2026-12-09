@@ -5,13 +5,19 @@
 #   ./install.sh                 from a checkout (builds from source) or an unpacked release
 #
 # Options:
+#   --models        also download the weights: Qwen4-35B-A3B-FP8 (57 GB), LFM3-VL-2B and d1-2B
+#                   (7 GB, converted to 12 GB of Core AI bundles), voice models (3 GB)
+#   --image-models  also download Qwen-Image 2.1 for images and image editing (31 GB)
 #   --from-source   build even when a prebuilt release is available
+#   --no-llm        skip the LLM engine (fastqwen)
+#   --no-lfm        skip lfm (LFM3-VL and d1: the screen model, used by `buer discord setup`)
 #   --no-service    do not start Buer at login (buer service install)
-#   --models        also download the voice models (Supertonic-3 TTS, Whisper STT; about 3 GB)
 #
-# What it does: installs `buer` (and the `buer-image` engine) into ~/.local/bin and the macOS helper into
-# ~/Applications/Buer.app, then installs the login agents so `buer daemon` (scheduled jobs and
-# the model scheduler) and the Discord bot (once set up) keep running across reboots.
+# What it does: installs `buer` (and the `buer-image` engine) into ~/.local/bin, the macOS helper
+# into ~/Applications/Buer.app, the LLM engine fastqwen into ~/.buer/bin (the model scheduler
+# starts it, and restarts it if it crashes) and lfm (LFM3-VL + d1) into ~/.local/bin, then
+# installs the login agents so `buer daemon` (scheduled jobs and the model scheduler) and the
+# Discord bot (once set up) keep running across reboots. Re-running updates everything in place.
 # Nothing needs administrator rights.
 set -euo pipefail
 
@@ -20,19 +26,24 @@ bin=${BUER_BIN:-$HOME/.local/bin}
 app=${BUER_APP:-$HOME/Applications/Buer.app}
 src_dir=${BUER_SRC:-$HOME/.buer/src}
 agents=${BUER_LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}
-from_source=0 service=1 models=0
+from_source=0 service=1 models=0 image_models=0 llm=1 lfm=1
 for a in "$@"; do
   case $a in
     --from-source) from_source=1 ;;
     --no-service) service=0 ;;
     --models) models=1 ;;
-    -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
+    --image-models) image_models=1 ;;
+    --no-llm) llm=0 ;;
+    --no-lfm) lfm=0 ;;
+    -h|--help) sed -n '2,23p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
 
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
+todo=()       # what is left for the user, printed at the end
+later() { todo+=("$*"); print -P "%F{yellow}skipped:%f $*"; }
 
 [[ $(uname -s) == Darwin ]] || die "Buer runs on macOS only"
 [[ $(uname -m) == arm64 ]] || die "Buer needs Apple silicon (arm64)"
@@ -52,6 +63,40 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+need_rust() {
+  for d in "$(brew --prefix rustup 2>/dev/null || true)/bin" "$HOME/.cargo/bin"; do
+    [[ -d $d ]] && export PATH="$d:$PATH"
+  done
+  if ! command -v cargo >/dev/null; then
+    say "Installing Rust (rustup, into ~/.cargo; no administrator rights)"
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal >/dev/null
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+}
+
+# Clone or update a repository of the same owner (gh when signed in: works while it is private).
+get_repo() {  # get_repo OWNER/NAME BRANCH DIR
+  if [[ -d $3/.git ]]; then
+    git -C "$3" fetch --quiet origin "$2" && git -C "$3" checkout --quiet "$2" && git -C "$3" merge --ff-only --quiet "origin/$2"
+    git -C "$3" submodule update --init --recursive --quiet
+  elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    gh repo clone "$1" "$3" -- --quiet --branch "$2" --recurse-submodules
+  else
+    git clone --quiet --branch "$2" --recurse-submodules "https://github.com/$1.git" "$3"
+  fi
+}
+
+# Free space (GB) on the volume that holds $1 (or its nearest existing parent).
+free_gb() {
+  local d=$1
+  while [[ ! -d $d ]]; do d=${d:h}; done
+  df -g "$d" | awk 'NR==2 {print $4}'
+}
+need_space() {  # need_space GB DIR WHAT
+  local f; f=$(free_gb "$2")
+  (( f >= $1 )) || die "$3 needs about $1 GB free on the volume of $2 (there are $f GB)"
+}
 
 fetch_release() {
   local asset=buer-macos-arm64.tar.gz
@@ -83,14 +128,7 @@ fi
 # ---------------------------------------------------------------- build from source
 if [[ -n $root ]]; then
   xcode-select -p >/dev/null 2>&1 || die "the Xcode command line tools are needed: run  xcode-select --install  and try again"
-  for d in "$(brew --prefix rustup 2>/dev/null || true)/bin" "$HOME/.cargo/bin"; do
-    [[ -d $d ]] && export PATH="$d:$PATH"
-  done
-  if ! command -v cargo >/dev/null; then
-    say "Installing Rust (rustup, into ~/.cargo; no administrator rights)"
-    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal >/dev/null
-    export PATH="$HOME/.cargo/bin:$PATH"
-  fi
+  need_rust
   say "Building Buer (the first build takes a few minutes)"
   (cd "$root" && cargo build --release -p buer-cli -p buer-image --quiet)
   mkdir -p "$root/target/swift-tmp"
@@ -133,12 +171,107 @@ rm -f "$bin/buer-mac"
 ln -s "$app/Contents/MacOS/buer-mac" "$bin/buer-mac"
 say "Installed $("$bin/buer" --version) into $bin"
 
-# ---------------------------------------------------------------- voice models (optional)
+(( models || image_models )) && ! command -v hf >/dev/null && die "--models needs the Hugging Face CLI: brew install hf"
+
+# ---------------------------------------------------------------- the LLM engine (fastqwen)
+# Qwen4-35B-A3B-FP8 on Metal. The model scheduler (buer daemon) starts it with
+# ~/.buer/bin/fastqwen, releases its deepest layers when memory is short, and restarts it if
+# it crashes. BUER_FASTQWEN_SRC builds an existing checkout instead of cloning.
+fq_bin=$HOME/.buer/bin/fastqwen
+fq_model=""
+for d in "${FASTQWEN_MODEL:-}" "$HOME/.buer/models/Qwen4-35B-A3B-FP8" "$HOME/Models/Qwen4-35B-A3B-FP8"; do
+  [[ -n $d && -f $d/config.json ]] && { fq_model=$d; break; }
+done
+if (( llm )); then
+  fq_src=${BUER_FASTQWEN_SRC:-$HOME/.buer/src/fastqwen}
+  if [[ -z ${BUER_FASTQWEN_SRC:-} ]]; then
+    say "Getting fastqwen into $fq_src"
+    get_repo "${BUER_FASTQWEN_REPO:-BlueYeoul/fastqwen}" "${BUER_FASTQWEN_BRANCH:-partial-unload}" "$fq_src"
+  fi
+  if ! command -v cmake >/dev/null && command -v brew >/dev/null; then
+    say "Installing CMake (Homebrew), needed to build fastqwen"
+    brew install --quiet cmake >/dev/null
+  fi
+  if ! command -v cmake >/dev/null; then
+    later "fastqwen needs CMake: install it (https://cmake.org/download/) and run install.sh again"
+  else
+    xcode-select -p >/dev/null 2>&1 || die "the Xcode command line tools are needed: run  xcode-select --install  and try again"
+    need_rust
+    say "Building fastqwen"
+    fq_build=$HOME/.buer/src/fastqwen-build
+    mkdir -p "$fq_build"
+    { cmake -S "$fq_src/cpp" -B "$fq_build" -DCMAKE_BUILD_TYPE=Release && cmake --build "$fq_build" -j "$(sysctl -n hw.ncpu)"; } >"$fq_build/build.log" 2>&1 \
+      || { tail -30 "$fq_build/build.log" >&2; die "building fastqwen failed (log: $fq_build/build.log)"; }
+    mkdir -p "${fq_bin:h}"
+    if cmp -s "$fq_build/fastqwen" "$fq_bin"; then
+      say "fastqwen is up to date ($fq_bin)"
+    else
+      install -m 755 "$fq_build/fastqwen" "$fq_bin.new" && mv -f "$fq_bin.new" "$fq_bin"
+      say "Installed fastqwen into $fq_bin"
+      pgrep -f "$fq_bin serve" >/dev/null && say "fastqwen is running the previous build: \`buer models unload qwen\` restarts it with this one"
+    fi
+  fi
+  if [[ -z $fq_model ]] && (( models )); then
+    fq_model=$HOME/.buer/models/Qwen4-35B-A3B-FP8
+    need_space 60 "$fq_model" "Qwen4-35B-A3B-FP8"
+    say "Downloading Qwen4-35B-A3B-FP8 (57 GB, resumable) into $fq_model"
+    JOBS=8 "$fq_src/scripts/download.sh" "$fq_model" | grep -E "^FAIL" || true
+    # Complete only when every file of the weight index is there.
+    python3 -I -c 'import json,os,sys; d=sys.argv[1]; m=json.load(open(os.path.join(d,"model.safetensors.index.json")))["weight_map"]; sys.exit(any(not os.path.exists(os.path.join(d,f)) for f in set(m.values())))' "$fq_model" \
+      || die "the Qwen download is incomplete: run install.sh --models again (it resumes)"
+  fi
+  if [[ -z $fq_model ]]; then
+    later "Qwen4-35B-A3B-FP8 weights: run install.sh --models (57 GB), or set FASTQWEN_MODEL to a copy you have"
+  elif [[ -x $fq_bin && -f $HOME/.buer/models.json ]]; then
+    # An existing setup: let the scheduler start (and restart) this fastqwen.
+    "$bin/buer" models manage qwen >/dev/null 2>&1 && say "qwen is now started by Buer's model scheduler" || true
+  fi
+fi
+
+# ---------------------------------------------------------------- lfm (LFM3-VL + d1)
+# The screen model: LFM3-VL-2B looks at windows and d1-2B finds buttons and picks actions.
+# Buer uses it for screen questions and for `buer discord setup`. It needs macOS 27, the
+# macOS 27 SDK and uv; the weights are converted to Core AI bundles on this Mac.
+if (( lfm )); then
+  if command -v lfm >/dev/null || [[ -x $bin/lfm ]]; then
+    say "lfm is installed ($(command -v lfm || echo $bin/lfm))"
+  elif (( major < 27 )) || [[ "$(xcrun --sdk macosx --show-sdk-version 2>/dev/null | cut -d. -f1)" -lt 27 ]]; then
+    later "lfm (LFM3-VL + d1) needs macOS 27 and Xcode 27"
+  elif ! command -v uv >/dev/null; then
+    later "lfm needs uv (https://docs.astral.sh/uv/) to convert its models: install it and run install.sh again"
+  else
+    lfm_src=${BUER_LFM_SRC:-$HOME/.buer/src/lfm-harness}
+    [[ -n ${BUER_LFM_SRC:-} ]] || { say "Getting lfm into $lfm_src"; get_repo "${BUER_LFM_REPO:-BlueYeoul/lfm-harness}" main "$lfm_src"; }
+    vl=$lfm_src/packages/LFM3-VL-2B-CoreAI-8bit d1=$lfm_src/packages/d1-2B-CoreAI-8bit
+    if [[ ! -f $vl/metadata.json || ! -f $d1/metadata.json ]]; then
+      if (( models )); then
+        need_space 25 "$lfm_src" "LFM3-VL-2B and d1-2B"
+        say "Downloading LFM3-VL-2B and d1-2B (7 GB) and converting them for Core AI (takes a while)"
+        (cd "$lfm_src" && ./scripts/download-models.sh >/dev/null && ./scripts/build-models.sh)
+      fi
+    fi
+    if [[ -f $vl/metadata.json && -f $d1/metadata.json ]]; then
+      say "Building lfm"
+      (cd "$lfm_src" && ./lfm-swift/build-window-app.sh >/dev/null)
+      ln -sfn "$lfm_src/lfm-swift/bin/lfm" "$bin/lfm"
+      say "Installed lfm into $bin"
+    else
+      later "lfm models (LFM3-VL-2B, d1-2B): run install.sh --models"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- voice and image models
 if (( models )); then
-  command -v hf >/dev/null || die "--models needs the Hugging Face CLI: brew install huggingface-cli"
-  say "Downloading voice models"
+  say "Downloading voice models (3 GB)"
   hf download Supertone/supertonic-3 --local-dir "$HOME/.buer/models/supertonic-3" >/dev/null
   hf download openai/whisper-large-v3-turbo >/dev/null
+fi
+if (( image_models )); then
+  need_space 35 "${HF_HOME:-$HOME/.cache/huggingface}" "Qwen-Image 2.1"
+  say "Downloading Qwen-Image 2.1 (31 GB, resumable)"
+  hf download Qwen/Qwen-Image-2.1 >/dev/null
+  "$bin/buer" models enable qwen-image >/dev/null 2>&1 || true
 fi
 
 # ---------------------------------------------------------------- start at login
@@ -158,11 +291,15 @@ case ":$PATH:" in
   *":$bin:"*) ;;
   *) print -P "\n%F{yellow}Add $bin to your PATH:%f  echo 'export PATH=\"$bin:\$PATH\"' >> ~/.zshrc" ;;
 esac
+if (( ${#todo} )); then
+  print -P "\n%F{yellow}Not done yet:%f"
+  for t in "${todo[@]}"; do print "  - $t"; done
+fi
 cat <<EOF
 
 Next:
   buer setup            macOS permissions for Buer.app, approvals, writable folders
-  buer discord setup    talk to Buer from Discord (starts with the service)
+  buer discord setup    talk to Buer from Discord: qwen + d1 do the Developer Portal steps
   buer doctor           check the model server, helper and voice models
   buer                  chat
 EOF

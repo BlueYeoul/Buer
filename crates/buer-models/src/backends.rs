@@ -250,9 +250,13 @@ impl Backend for Server {
         Ok(())
     }
 
+    /// Down when its process is gone; a process that is alive but does not answer its health
+    /// check in time (busy with a long request) is not known to be down.
     fn probe(&self) -> Option<bool> {
-        let running = !self.pids().is_empty();
-        Some(running && http_ok(&self.health_url, Duration::from_secs(2)))
+        if self.pids().is_empty() {
+            return Some(false);
+        }
+        http_ok(&self.health_url, Duration::from_secs(2)).then_some(true)
     }
 
     fn footprint(&self) -> Option<u64> {
@@ -439,7 +443,11 @@ impl Backend for Fastqwen {
         }
     }
     fn probe(&self) -> Option<bool> {
-        Some(http_ok(&format!("{}/health", self.url), Duration::from_secs(2)))
+        match &self.server {
+            // Ours: down only when the process is gone (see `Server::probe`).
+            Some(s) => s.probe(),
+            None => Some(http_ok(&format!("{}/health", self.url), Duration::from_secs(2))),
+        }
     }
     /// The full size: process footprint plus all its GPU weights (resident or released).
     fn footprint(&self) -> Option<u64> {

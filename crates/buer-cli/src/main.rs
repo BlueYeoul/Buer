@@ -1,6 +1,7 @@
 //! `buer`: a local, always-available assistant agent.
 
 mod discord;
+mod discord_auto;
 mod models;
 mod service;
 mod setup;
@@ -553,7 +554,8 @@ fn daemon_running(cfg: &Config) -> bool {
 const DISCORD_HELP: &str = "buer discord — talk to Buer from Discord
 
   buer discord                 run the bot (keep it running, like `buer daemon`)
-  buer discord setup           guided setup: token, owner, intent check, invite, start
+  buer discord setup           set up the bot: with lfm installed, qwen + d1 do the Developer
+                               Portal steps in the browser (--manual: you do them)
   buer discord start | stop    run the bot in the background and at every login (or stop that)
   buer discord token           read the bot token from stdin and store it (mode 600)
   buer discord allow USER_ID   let this Discord user give instructions (your own ID)
@@ -606,9 +608,10 @@ fn discord_start(cfg: &Config) -> Result<()> {
     bail!("the Discord bot did not stay up; see {}", cfg.home.join("logs/discord.log").display())
 }
 
-/// `buer discord setup`: everything but what needs the user's Discord account. The token goes
+/// `buer discord setup`: with lfm, qwen + d1 do the portal steps (see discord_auto); the person
+/// keeps what needs their Discord account itself (terms, login, passwords). The token goes
 /// from the user (hidden typing or the clipboard) straight into ~/.buer/discord_token.
-fn discord_setup(cfg: &Config) -> Result<()> {
+fn discord_setup(cfg: &Config, manual: bool) -> Result<()> {
     let line = |prompt: &str| -> Result<String> {
         eprint!("{prompt}");
         let mut s = String::new();
@@ -619,6 +622,23 @@ fn discord_setup(cfg: &Config) -> Result<()> {
         Ok(t) if discord::Rest::new(&t).me().is_ok() => {
             println!("✓ a working bot token is already stored");
             t
+        }
+        _ if !manual && std::io::IsTerminal::is_terminal(&std::io::stdin()) && discord_auto::Lfm::find(cfg).is_some() => {
+            let lfm = discord_auto::Lfm::find(cfg).expect("checked");
+            println!("1. Buer sets up the bot in the Developer Portal: qwen plans each step and d1 reads the screen.\n   You keep the parts only you may do (agreeing to the terms, logging in, passwords). `--manual` skips this.");
+            // Keep qwen loaded while lfm plans with it.
+            let _lease = buer_agent::models::hold(&cfg.model.base_url).ok().flatten();
+            let check = |t: &str| store_discord_token(cfg, t).map(|_| ());
+            match discord_auto::create_bot(&lfm, &discord_auto::Terminal, &open_url, &discord_auto::paste, &check) {
+                Ok(t) => {
+                    println!("✓ token stored ({})", discord::token_path(cfg).display());
+                    t
+                }
+                Err(e) => {
+                    println!("✗ the automatic setup stopped: {e:#}\n  Run `buer discord setup --manual` to do the steps yourself.");
+                    return Ok(());
+                }
+            }
         }
         _ => {
             println!("1. Discord Developer Portal opens in your browser. There:");
@@ -661,6 +681,17 @@ fn discord_setup(cfg: &Config) -> Result<()> {
         None => println!("! could not read the application's owner: run `buer discord allow <your user ID>`"),
     }
 
+    if !discord::has_message_content(&app) && !manual {
+        // The application exists (an older bot, or the step above did not stick): let lfm try.
+        if let Some(lfm) = discord_auto::Lfm::find(cfg) {
+            open_url(&format!("https://discord.com/developers/applications/{bot_id}/bot"));
+            let _lease = buer_agent::models::hold(&cfg.model.base_url).ok().flatten();
+            if let Ok(w) = discord_auto::wait_for_portal(&lfm, std::time::Duration::from_secs(30)) {
+                let _ = discord_auto::step(&lfm, &discord_auto::Terminal, "turn on Message Content Intent", discord_auto::INTENT, w.id);
+                app = rest.application()?;
+            }
+        }
+    }
     if !discord::has_message_content(&app) {
         open_url(&format!("https://discord.com/developers/applications/{bot_id}/bot"));
         loop {
@@ -728,7 +759,7 @@ fn cmd_discord(cfg: Config, args: &[String]) -> Result<()> {
             println!("stored token for bot {} ({}) in {}", me["username"].as_str().unwrap_or("?"), me["id"].as_str().unwrap_or("?"), discord::token_path(&cfg).display());
             Ok(())
         }
-        "setup" => discord_setup(&cfg),
+        "setup" => discord_setup(&cfg, args.iter().any(|a| a == "--manual")),
         "start" => discord_start(&cfg),
         "stop" => {
             let had = service::uninstall_discord()?;
