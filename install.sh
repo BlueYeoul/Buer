@@ -6,7 +6,7 @@
 #
 # By default it also downloads the weights Buer runs on (asking first in a terminal):
 # Qwen4-35B-A3B-FP8 (57 GB), LFM3-VL-2B and d1-2B (7 GB, converted to 12 GB of Core AI bundles)
-# and the voice models (3 GB). Downloads resume where they stopped.
+# and the voice models (3 GB). Small-memory Macs also prepare ~25 GiB of Q6 experts locally.
 #
 # Options:
 #   --no-models     do not download weights (install.sh again later fetches them)
@@ -254,15 +254,20 @@ if (( llm )); then
     xcode-select -p >/dev/null 2>&1 || die "the Xcode command line tools are needed: run  xcode-select --install  and try again"
     need_rust
     say "Building fastqwen"
-    fq_build=$deps/fastqwen-build
+    fq_build=$deps/fastqwen-build-q6
+    fq_revision=""
+    # This is the public partial-unload revision the bundled Q6 patch is based on.
+    if [[ -z ${BUER_FASTQWEN_SRC:-}${BUER_FASTQWEN_BRANCH:-}${BUER_FASTQWEN_REPO:-} ]]; then
+      fq_revision=5ca84970f34c3a5ade97e1e9c2850787a8bfd3b2
+    fi
     mkdir -p "$fq_build"
-    { cmake -S "$fq_src/cpp" -B "$fq_build" -DCMAKE_BUILD_TYPE=Release && cmake --build "$fq_build" -j "$(sysctl -n hw.ncpu)"; } >"$fq_build/build.log" 2>&1 \
+    zsh "${root:-$stage}/scripts/build-fastqwen.sh" "$fq_src" "$fq_build" "$fq_revision" >"$fq_build/build.log" 2>&1 \
       || { tail -30 "$fq_build/build.log" >&2; die "building fastqwen failed (log: $fq_build/build.log)"; }
     mkdir -p "${fq_bin:h}"
-    if cmp -s "$fq_build/fastqwen" "$fq_bin"; then
+    if cmp -s "$fq_build/cmake/fastqwen" "$fq_bin"; then
       say "fastqwen is up to date ($fq_bin)"
     else
-      install -m 755 "$fq_build/fastqwen" "$fq_bin.new" && mv -f "$fq_bin.new" "$fq_bin"
+      install -m 755 "$fq_build/cmake/fastqwen" "$fq_bin.new" && mv -f "$fq_bin.new" "$fq_bin"
       say "Installed fastqwen into $fq_bin"
       pgrep -f "$fq_bin serve" >/dev/null && say "fastqwen is running the previous build: \`buer models unload qwen\` restarts it with this one"
     fi
@@ -278,7 +283,10 @@ if (( llm )); then
   fi
   if [[ -z $fq_model ]]; then
     (( models )) || later "Qwen4-35B-A3B-FP8 weights: run install.sh again (57 GB), or set FASTQWEN_MODEL to a copy you have"
-  elif [[ -x $fq_bin && -f $HOME/.buer/models.json ]]; then
+  elif [[ -x $fq_bin ]]; then
+    FASTQWEN_MODEL=$fq_model "$bin/buer" models prepare-qwen || die "could not prepare Qwen expert weights"
+  fi
+  if [[ -n $fq_model && -x $fq_bin && -f $HOME/.buer/models.json ]]; then
     # An existing setup: let the scheduler start (and restart) this fastqwen.
     if FASTQWEN_MODEL=$fq_model "$bin/buer" models manage qwen >/dev/null 2>&1; then
       say "qwen is now started by Buer's model scheduler"
