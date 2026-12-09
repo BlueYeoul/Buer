@@ -50,7 +50,7 @@ What the installer does:
   needs the Xcode command line tools.
 - **Placement:** `buer` goes in `~/.local/bin` and the macOS helper in
   `~/Applications/Buer.app`.
-- **LLM engine:** fastqwen (the `partial-unload` branch) is built into `~/.buer/bin/fastqwen`.
+- **LLM engine:** fastqwen (the pinned `partial-unload` revision with Buer’s bundled expert-quantization patch) is built into `~/.buer/bin/fastqwen`.
   CMake comes from Homebrew if it is missing. The model scheduler starts it, and restarts it
   if it crashes. Its source is in `~/.buer/deps/`. Qwen4-35B-A3B-FP8 goes into
   `~/.buer/models/` unless a copy is found (`$FASTQWEN_MODEL`, `~/Models/`). `--no-llm`
@@ -192,6 +192,10 @@ The bot needs the **Message Content** intent, which you turn on in the Developer
 lfm vision daemon, the voice engines and image models such as Qwen-Image or Krea. The
 scheduler is modeld, and `buer daemon` runs it. You can also run it alone with
 `buer models serve`.
+
+For a managed Qwen server, installation and startup select Q6 routed experts when the model budget is below 40,000 MiB. With the default budget, a 48 GiB Mac uses Q6 and a 64 GiB Mac uses FP8. The selection uses installed memory and the configured budget. Existing `models.json` entries are evaluated on startup. An explicit `--bits` in the serve command takes precedence.
+
+The first Q6 preparation needs about 25 GiB of disk space alongside the original checkpoint. Subsequent starts reuse completed shards. Below a 34,000 MiB budget, the compact launch profile streams experts from disk and defaults to an 8,192-token context and 128-token batches. It reserves at least 1 GiB for the expert cache and estimates 9 GiB for the rest of the engine. On small Macs the automatic budget reduces its app allowance to fit this 10 GiB profile while retaining the system reserve. An explicit model budget still applies. A running server picks up the profile on its next launch.
 
 How it behaves:
 

@@ -105,12 +105,13 @@ pub struct Server {
     /// Where the running server's process group is recorded, so a restarted modeld finds
     /// (and can stop) a server it started before.
     pub pidfile: Option<PathBuf>,
+    pub(crate) prepare_qwen: Option<crate::qwen::Prepare>,
     child: Mutex<Option<Child>>,
 }
 
 impl Server {
     pub fn new(cmd: Vec<String>, health_url: String) -> Server {
-        Server { cmd, env: vec![], cwd: None, health_url, endpoint: None, ready_timeout: Duration::from_secs(300), log: None, adopt: false, pidfile: None, child: Mutex::new(None) }
+        Server { cmd, env: vec![], cwd: None, health_url, endpoint: None, ready_timeout: Duration::from_secs(300), log: None, adopt: false, pidfile: None, prepare_qwen: None, child: Mutex::new(None) }
     }
 
     /// A server group this scheduler started earlier (before a restart) that is still alive.
@@ -165,6 +166,7 @@ impl Backend for Server {
                 bail!("{prog} (started earlier, process group {pg}) did not become ready within {} s", self.ready_timeout.as_secs());
             }
         }
+        if let Some(prepare) = &self.prepare_qwen { prepare.run(self.cwd.as_deref())?; }
         let mut c = Command::new(prog);
         c.args(args).stdin(Stdio::null()).process_group(0);
         for (k, v) in &self.env {
@@ -463,7 +465,8 @@ impl Backend for Fastqwen {
         self.server.is_some()
     }
     fn can_release(&self) -> bool {
-        true
+        !self.server.as_ref().is_some_and(|s| s.cmd.windows(2).any(|w|
+            w[0] == "--expert-cache" && w[1].parse::<f64>().is_ok_and(|v| v > 0.0)))
     }
     fn release(&self, bytes: u64) -> Result<u64> {
         let v: Value = Self::agent(Duration::from_secs(600))

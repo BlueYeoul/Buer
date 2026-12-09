@@ -29,6 +29,7 @@ pub const HELP: &str = "buer models — keep Buer's models within a memory budge
   buer models enable NAME | disable NAME
   buer models manage NAME      let Buer stop and restart a model you started by hand
                                (takes its exact command line from the running process)
+  buer models prepare-qwen    prepare the installed Qwen expert format chosen for this Mac
   buer models budget GB|auto   memory the models may use together
   buer models path             print the path of models.json (edit it to add models)
 
@@ -218,6 +219,25 @@ pub fn cmd(cfg: Config, args: &[String]) -> Result<()> {
                     let s = mc.build(&cfg.home, &idle);
                     print_status(&s.status(), false, &mc);
                 }
+            }
+        }
+        "prepare-qwen" => {
+            let mut mc = if cfg.home.join("models.json").is_file() { config(&cfg)? }
+                else { ModelsConfig::defaults_in(&cfg.model.base_url, Some(&cfg.home)) };
+            if mc.entry("qwen").and_then(|m| m.qwen_command()).is_none() {
+                let (bin, model) = buer_models::config::fastqwen_install(&cfg.home)
+                    .context("FastQwen or its model is missing; run install.sh or set FASTQWEN_MODEL")?;
+                mc.models.retain(|m| m.name != "qwen");
+                mc.models.push(buer_models::config::managed_fastqwen(&bin, &model, &cfg.model.base_url));
+            }
+            let qwen = mc.entry("qwen").context("no Qwen model")?;
+            let (cmd, cwd) = qwen.qwen_command().context("expected managed FastQwen")?;
+            let mut cmd = cmd.to_vec();
+            let mut cost = qwen.policy.cost_mb;
+            if let Some(prepare) = buer_models::qwen::configure(&mut cmd, &mut cost, mc.qwen_budget(), qwen.qwen_model_env()) {
+                prepare.run(cwd)?;
+            } else {
+                println!("Using the original Qwen experts");
             }
         }
         "serve" => {

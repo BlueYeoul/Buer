@@ -24,6 +24,9 @@ for b in buer buer-image; do
   codesign --force --sign - "$out/bin/$b" >/dev/null 2>&1
 done
 cp swift/BuerMac/Info.plist install.sh README.md "$out/"
+mkdir -p "$out/scripts" "$out/patches"
+cp scripts/build-fastqwen.sh "$out/scripts/"
+cp patches/fastqwen-expert-quant.patch patches/FastQwen-LICENSE "$out/patches/"
 echo "$version" > "$out/VERSION"
 # install.sh uses a release only when this is main's newest commit.
 git rev-parse HEAD > "$out/COMMIT"

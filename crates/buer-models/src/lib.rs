@@ -4,6 +4,7 @@ pub mod backends;
 pub mod config;
 pub mod image;
 pub mod mem;
+pub mod qwen;
 pub mod sched;
 pub mod server;
 

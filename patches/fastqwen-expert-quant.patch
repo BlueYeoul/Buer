@@ -1,0 +1,1014 @@
+diff --git a/cpp/CMakeLists.txt b/cpp/CMakeLists.txt
+index c06a7b6..4ce8dcd 100644
+--- a/cpp/CMakeLists.txt
++++ b/cpp/CMakeLists.txt
+@@ -35,6 +35,7 @@ add_dependencies(fq_rs fq_rs_build)
+ add_library(fq_core STATIC
+   src/model.cpp
+   src/kernels.cpp
++  src/weight_variants.cpp
+   src/safetensors.cpp
+   src/tokenizer.cpp
+   src/metal_model.mm
+@@ -46,7 +47,7 @@ add_library(fq_core STATIC
+   ${FQ_MSL_H})
+ target_include_directories(fq_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+ set_source_files_properties(src/metal_model.mm src/vision.mm src/vision_ane.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+-target_link_libraries(fq_core PUBLIC fq_rs "-framework Accelerate" "-framework Metal" "-framework Foundation"
++target_link_libraries(fq_core PUBLIC fq_rs curl "-framework Accelerate" "-framework Metal" "-framework Foundation"
+   "-framework ImageIO" "-framework CoreGraphics" "-framework CoreML")
+ 
+ # packaged CLI / server
+diff --git a/cpp/src/fastqwen.cpp b/cpp/src/fastqwen.cpp
+index 236fb9f..a2fbb5b 100644
+--- a/cpp/src/fastqwen.cpp
++++ b/cpp/src/fastqwen.cpp
+@@ -7,6 +7,7 @@
+ #include <ctime>
+ #include <iostream>
+ #include <mutex>
++#include <optional>
+ #include <random>
+ #include <thread>
+ 
+@@ -18,6 +19,7 @@
+ #include "tokenizer.h"
+ #include "vision.h"
+ #include "vision_ane.h"
++#include "weight_variants.h"
+ 
+ using namespace fq;
+ 
+@@ -28,6 +30,7 @@ static void usage(FILE* f) {
+           "fastqwen %s - Qwen4-35B-A3B-FP8 on Apple GPUs (Metal, FP8)\n"
+           "\n"
+           "usage:\n"
++          "  fastqwen quantize -m DIR --bits 4|6  pack routed experts for this model\n"
+           "  fastqwen serve -m DIR [options]     OpenAI-compatible HTTP server\n"
+           "  fastqwen run   -m DIR [options]     chat in the terminal (interactive without -p)\n"
+           "\n"
+@@ -40,7 +43,9 @@ static void usage(FILE* f) {
+           "                           the rest by prompt lookup (n-gram match in the context)\n"
+           "      --draft-p-min P      > 0: chain the MTP head for drafts 2..N instead, while their joint probability\n"
+           "                           >= P (default 0 = prompt lookup)\n"
+-          "      --fp8-dense MODE     main | all: BF16 projections re-quantized to block FP8 (default main)\n"
++          "      --bits 4|6           load that packed expert variant (default: original FP8 experts)\n"
++          "      --lm-head-fix        download and use the multilingual output-head fix\n"
++          "      --fp8-dense MODE     main | all: BF16 projections re-quantized to block FP8 (default main, disabled with --bits)\n"
+           "      --cache-slots N      prefix-cache snapshots kept (default 6; each holds the recurrent state at one\n"
+           "                           prompt position: end of a prompt, start of its last message, every 8192 tokens)\n"
+           "      --cache-lanes N      attention-cache lanes, 1..4 (default 2): interleaved conversations keep their\n"
+@@ -97,7 +102,9 @@ struct Settings {
+   int image_max_tokens = 1024;
+   std::string vision_backend = "gpu", vision_ane;
+   std::vector<std::string> images;
+-  DenseFP8 dense = DenseFP8::Main;
++  std::optional<DenseFP8> dense;
++  int bits = 0;
++  bool lm_head_fix = false;
+   double expert_cache = 0;  // GB, 0 = all experts mapped
+   bool pin_weights = false;
+   std::string expert_cache_dir;
+@@ -141,6 +148,7 @@ struct Runtime {
+       snprintf(b, sizeof b, " (hit %.1f%%, %ld loads, %.1fs)", n ? 100.0 * m.expert_hits / n : 0.0, m.expert_loads,
+                m.expert_load_s);
+       s += " | experts " + fmt_bytes(m.expert_cache) + "/" + fmt_bytes(m.expert_cache_cap) + " cached" + b;
++      s += " + " + fmt_bytes(m.expert_scales) + " scales";
+     }
+     s += " | KV " + fmt_bytes(m.kv_used) + "/" + fmt_bytes(m.kv_capacity) + " (ctx " + std::to_string(m.ctx_used) +
+          "/" + std::to_string(m.ctx_max) + ") | states " + fmt_bytes(m.state) + " | scratch " + fmt_bytes(m.other);
+@@ -169,6 +177,7 @@ struct Runtime {
+       Json x = Json::object();
+       x.set("cached", Json::number((double)m.expert_cache));
+       x.set("capacity", Json::number((double)m.expert_cache_cap));
++      x.set("scales", Json::number((double)m.expert_scales));
+       x.set("hits", Json::number((double)m.expert_hits));
+       x.set("loads", Json::number((double)m.expert_loads));
+       x.set("load_seconds", Json::number(m.expert_load_s));
+@@ -204,7 +213,9 @@ struct Runtime {
+     Options opt;
+     opt.max_context = S.ctx;
+     opt.max_chunk = S.batch;
+-    opt.dense_fp8 = S.dense;
++    opt.dense_fp8 = S.dense.value_or(S.bits ? DenseFP8::None : DenseFP8::Main);
++    opt.expert_bits = S.bits;
++    opt.lm_head_fix = S.lm_head_fix;
+     opt.mtp = S.draft == "mtp";
+     opt.mtp_depth = S.draft_max;
+     opt.snapshots = S.cache_slots;
+@@ -1101,7 +1112,7 @@ static int run_chat(Runtime& R) {
+   return 0;
+ }
+ 
+-int main(int argc, char** argv) {
++int main(int argc, char** argv) try {
+   Runtime R;
+   Settings& S = R.S;
+   if (const char* m = getenv("FASTQWEN_MODEL")) S.dir = m;
+@@ -1129,6 +1140,11 @@ int main(int argc, char** argv) {
+     else if (a == "--cache-slots") S.cache_slots = (int)num();
+     else if (a == "--cache-lanes") S.cache_lanes = (int)num();
+     else if (a == "--draft-p-min") S.draft_p_min = (float)num();
++    else if (a == "--bits") {
++      std::string v = next();
++      if (v != "4" && v != "6") { fprintf(stderr, "--bits expects 4 or 6\n"); return 1; }
++      S.bits = v == "4" ? 4 : 6;
++    } else if (a == "--lm-head-fix") S.lm_head_fix = true;
+     else if (a == "--fp8-dense") {
+       std::string m = next();
+       if (m != "main" && m != "all") { fprintf(stderr, "--fp8-dense: main | all\n"); return 1; }
+@@ -1164,8 +1180,15 @@ int main(int argc, char** argv) {
+   }
+   if (S.mode == "help") { usage(stdout); return 0; }
+   if (S.mode.empty()) S.mode = S.prompt.empty() ? "" : "run";
+-  if (S.mode != "serve" && S.mode != "run") { usage(stderr); return 1; }
++  if (S.mode != "serve" && S.mode != "run" && S.mode != "quantize") { usage(stderr); return 1; }
+   if (S.dir.empty()) { fprintf(stderr, "error: no model directory (-m DIR or $FASTQWEN_MODEL)\n"); return 1; }
++  if (S.mode == "quantize") {
++    if (!S.bits) { fprintf(stderr, "quantize requires --bits 4 or --bits 6\n"); return 1; }
++    SafeTensors tensors(S.dir);
++    prepareExperts(tensors, S.dir, S.bits, true);
++    if (S.lm_head_fix) loadFixedHead(tensors, S.dir);
++    return 0;
++  }
+   if (S.draft != "none" && S.draft != "mtp") { fprintf(stderr, "--draft: none | mtp\n"); return 1; }
+   if (S.draft_max < 1 || S.draft_max > 6) { fprintf(stderr, "--draft-max: 1..6\n"); return 1; }
+   if (S.cache_slots < 0 || S.cache_slots > 64) { fprintf(stderr, "--cache-slots: 0..64\n"); return 1; }
+@@ -1184,4 +1207,7 @@ int main(int argc, char** argv) {
+   R.model_id = S.alias.empty() ? S.dir.substr(S.dir.find_last_of('/') + 1) : S.alias;
+   if (S.mode == "serve") return serve(R);
+   return run_chat(R);
++} catch (const std::exception& error) {
++  fprintf(stderr, "error: %s\n", error.what());
++  return 1;
+ }
+diff --git a/cpp/src/fq_rs.h b/cpp/src/fq_rs.h
+index 5bebccf..3d7f0bd 100644
+--- a/cpp/src/fq_rs.h
++++ b/cpp/src/fq_rs.h
+@@ -16,6 +16,7 @@ struct FqResStats {
+ };
+ 
+ FqStore* fq_store_open(const char* dir, char* err, size_t errlen);
++int fq_store_append(FqStore*, const char* path, char* err, size_t errlen);
+ void fq_store_free(FqStore*);
+ size_t fq_store_nfiles(const FqStore*);
+ int fq_store_file(const FqStore*, size_t i, FqFile* out);
+diff --git a/cpp/src/main.cpp b/cpp/src/main.cpp
+index 334c08e..b233310 100644
+--- a/cpp/src/main.cpp
++++ b/cpp/src/main.cpp
+@@ -33,6 +33,7 @@ static void usage() {
+           "  --prompt-tokens N  repeat/truncate the prompt token ids to exactly N tokens (long-context benchmarks)\n"
+           "  --report N         print throughput every N tokens during prefill and decode\n"
+           "  --mtp              speculative decoding with the model's MTP head (Metal; lossless)\n"
++          "  --bits 4|6         use packed routed experts (Metal)\n"
+           "  --expert-cache GB  keep only GB of routed experts in memory, read the rest from SSD on demand (Metal)\n"
+           "  --vision-dump IMG PREFIX [--image-max-tokens N]   preprocess + encode IMG: PREFIX.patches.bin\n"
+           "                     (int32 gh, gw, then float32 patches) and PREFIX.feat.bin (float32 [tokens][hidden]);\n"
+@@ -106,7 +107,11 @@ int main(int argc, char** argv) {
+     } else if (a == "--prompt-tokens") prompt_tokens = std::stoi(next());
+     else if (a == "--report") report = std::stoi(next());
+     else if (a == "--mtp") opt.mtp = true;
+-    else if (a == "--expert-cache") opt.expert_cache_gb = std::stod(next());
++    else if (a == "--bits") {
++      std::string v = next();
++      FQ_CHECK(v == "4" || v == "6", "--bits expects 4 or 6\n");
++      opt.expert_bits = v == "4" ? 4 : 6;
++    } else if (a == "--expert-cache") opt.expert_cache_gb = std::stod(next());
+     else if (a == "--expert-cache-dir") opt.expert_cache_dir = next();
+     else if (a == "--vision-dump") { vis_img = next(); vis_out = next(); }
+     else if (a == "--image-max-tokens") image_max_tokens = std::stoi(next());
+@@ -117,7 +122,10 @@ int main(int argc, char** argv) {
+   opt.max_chunk = chunk;
+   std::unique_ptr<Engine> eng;
+   if (backend == "metal" && metal_available()) eng = make_metal_engine(dir, opt);
+-  else eng = std::make_unique<Model>(dir, opt);
++  else {
++    FQ_CHECK(!opt.expert_bits, "--bits requires Metal\n");
++    eng = std::make_unique<Model>(dir, opt);
++  }
+   Engine& model = *eng;
+   const Config& c = model.cfg();
+ 
+diff --git a/cpp/src/metal_model.mm b/cpp/src/metal_model.mm
+index a0dbb7e..74db614 100644
+--- a/cpp/src/metal_model.mm
++++ b/cpp/src/metal_model.mm
+@@ -4,6 +4,7 @@
+ #import <Metal/Metal.h>
+ 
+ #include "metal_model.h"
++#include "weight_variants.h"
+ 
+ #include <Accelerate/Accelerate.h>
+ #include <fcntl.h>
+@@ -32,7 +33,7 @@
+ // argument structs: layout mirrors the MSL structs (all 4-byte fields)
+ struct GemvArgs { uint32_t rows, cols, scols, T, ystride, xstride; };
+ struct GemmArgs { uint32_t T, R, K, scols, isfp8; };
+-struct MoeArgs { uint32_t hidden, inter, K, gscols, dscols, accum, T; };
++struct MoeArgs { uint32_t hidden, inter, K, gscols, dscols, accum, T, bits; };
+ struct HcArgs { uint32_t hs, hc; float eps; uint32_t nd, ni, dfp8, dscols, ifp8, iscols, ncols; };
+ struct HcUpArgs { uint32_t hs, hc, K, fp8, scols; };
+ struct DnArgs { uint32_t T, C, nk, nv, dk, dv, vd; float eps; };
+@@ -46,6 +47,7 @@
+ struct ExpertPtrs { uint64_t g, gs, u, us, d, ds; };
+ 
+ struct Lin {
++  uint32_t bits = 0;  // packed routed expert, otherwise use the checkpoint dtype
+   bool fp8 = false;
+   int rows = 0, cols = 0;
+   id<MTLBuffer> w = nil;
+@@ -53,7 +55,7 @@
+   id<MTLBuffer> s = nil;
+   size_t sOff = 0;
+   int scols = 0;
+-  size_t bytes() const { return (size_t)rows * cols * (fp8 ? 1 : 2); }
++  size_t bytes() const { return (size_t)rows * cols * (bits ? bits : fp8 ? 8 : 16) / 8; }
+ };
+ struct GRes { id<MTLBuffer> norm; Lin down, up, inject; bool hasInject = false; };
+ struct LinW { Lin qkv, z, b, a, out; id<MTLBuffer> convW, negA, dtb, normW; };
+@@ -192,7 +194,8 @@ size_t release_weights(size_t bytes, int keep_layers, bool drop) override {
+   std::vector<float> floats(const std::string& name, float add = 0);
+   std::vector<int64_t> int64s(const std::string& name);
+   id<MTLBuffer> vec(const std::string& name, float add = 0) { return fbuf(floats(name, add)); }
+-  Lin lin(const std::string& name);
++  Lin lin(const std::string& name, int bits = 0);
++  std::string expertKey(const std::string& name) const;
+   GRes gres(const std::string& pre, bool combine);
+   void loadLayer(LayW& w, const std::string& pre, bool full, bool withPle);
+   void quantizeDense(DenseFP8 mode);
+@@ -292,7 +295,7 @@ void mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffer> hbuf, int
+   long xcPfLoads_ = 0;
+   // assigns slots to `keys` (slotOf must be -2 for them): free slots first, then by recency (LRU, or MRU when mru);
+   // slots with tick >= protect are not taken; the new slots get tick `st`
+-  void xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru);
++  size_t xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru);
+   void xcPrefetch(int layer, uint64_t protect);
+   void xcPrefetchIds(int layer, const int* ids, int n);
+   int xcPredictEnc(const Enc& e, int T);
+@@ -536,7 +539,7 @@ void benchLayers(int N) {
+         }
+         if (only == "moeexp") {
+           MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k + 1, (uint32_t)L.moe.gate[0].scols,
+-                    (uint32_t)L.moe.down[0].scols, 0, 1};
++                    (uint32_t)L.moe.down[0].scols, 0, 1, L.moe.gate[0].bits};
+           e.buf(L.moe.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bMixed, 0, 2); e.buf(bMoeH, 0, 3); e.bytes(a, 4);
+           e.run("moe_gate_up", (a.K * c.moe_inter + 7) / 8, 256);
+           e.buf(L.moe.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bWts, 0, 2); e.buf(bMoeH, 0, 3); e.buf(bY, 0, 4); e.bytes(a, 5);
+@@ -544,7 +547,7 @@ void benchLayers(int N) {
+         }
+         if (only == "moegu") {
+           MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k + 1, (uint32_t)L.moe.gate[0].scols,
+-                    (uint32_t)L.moe.down[0].scols, 0, 1};
++                    (uint32_t)L.moe.down[0].scols, 0, 1, L.moe.gate[0].bits};
+           e.buf(L.moe.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bMixed, 0, 2); e.buf(bMoeH, 0, 3); e.bytes(a, 4);
+           e.run("moe_gate_up", (a.K * c.moe_inter + 7) / 8, 256);
+         }
+@@ -644,6 +647,8 @@ void benchLayers(int N) {
+                                                                  error:&err];
+ 
+   st_ = std::make_unique<SafeTensors>(dir);
++  if (opt.expert_bits) prepareExperts(*st_, dir, opt.expert_bits, false);
++  if (opt.lm_head_fix) loadFixedHead(*st_, dir);
+   fileBufs_.assign(st_->files().size(), nil);
+   const std::string P = "model.language_model.";
+   {
+@@ -651,7 +656,7 @@ void benchLayers(int N) {
+     FQ_CHECK(t.dtype == DType::BF16 && t.shape.size() == 2 && t.shape[1] == c_.hidden, "embed_tokens: unsupported\n");
+     embedHost_ = (const uint16_t*)t.data;
+   }
+-  lmHead_ = lin("lm_head");
++  lmHead_ = lin(opt.lm_head_fix ? "fixed.lm_head" : "lm_head");
+   finalMix_ = gres(P + "hyper_connection_mixer.", false);
+   L_.resize(c_.n_layers);
+   for (int l = 0; l < c_.n_layers; l++) {
+@@ -753,7 +758,7 @@ void benchLayers(int N) {
+   compactWeights();
+   initResidency();
+   gqa_ = fuse_ && !off("gqa") && (c.head_dim == 256 || c.head_dim == 128) && c.n_heads % c.n_kv == 0 && c.n_heads / c.n_kv <= 8;
+-  sharedSlot_ = fuse_ && !off("slot");
++  sharedSlot_ = !opt.expert_bits && fuse_ && !off("slot");
+   for (auto& L : L_) {
+     auto& m = L.moe;
+     sharedSlot_ = sharedSlot_ && m.shGate.fp8 && m.shUp.fp8 && m.shDown.fp8 && m.shGate.rows == c.moe_inter &&
+@@ -809,14 +814,35 @@ void benchLayers(int N) {
+   return std::vector<int64_t>(p, p + t.numel());
+ }
+ 
+-Lin MetalModel::lin(const std::string& name) {
+-  auto& t = st_->get(name + ".weight");
++std::string MetalModel::expertKey(const std::string& name) const {
++  return opt_.expert_bits ? "q" + std::to_string(opt_.expert_bits) + "." + name : name;
++}
++
++Lin MetalModel::lin(const std::string& name, int bits) {
++  const auto key = (bits ? expertKey(name) : name) + ".weight";
++  const auto& t = st_->get(key);
+   FQ_CHECK(t.file_offset % 8 == 0, "tensor %s not 8-byte aligned\n", name.c_str());
+   Lin L;
++  FQ_CHECK(t.shape.size() == 2, "expected matrix %s\n", key.c_str());
+   L.rows = (int)t.shape[0];
+   L.cols = (int)t.shape[1];
+   L.w = fileBuf(t.file);
+   L.wOff = t.file_offset;
++  if (bits) {
++    const auto& orig = st_->get(name + ".weight");
++    const auto& sc = st_->get(key + "_scale");
++    FQ_CHECK(orig.shape.size() == 2 && orig.shape[0] == L.rows && orig.shape[1] % 16 == 0 &&
++             t.dtype == DType::U8 && orig.shape[1] * bits / 8 == L.cols && t.nbytes == (size_t)t.numel() &&
++             sc.dtype == DType::F32 && sc.shape.size() == 2 && sc.shape[0] == L.rows &&
++             sc.shape[1] == (orig.shape[1] + 63) / 64 && sc.nbytes == (size_t)sc.numel() * 4,
++             "incompatible packed expert %s\n", key.c_str());
++    L.bits = bits;
++    L.cols = (int)orig.shape[1];
++    L.s = fileBuf(sc.file);
++    L.sOff = sc.file_offset;
++    L.scols = (int)sc.shape[1];
++    return L;
++  }
+   if (t.dtype == DType::BF16) return L;
+   FQ_CHECK(t.dtype == DType::F8_E4M3, "unsupported dtype %s\n", name.c_str());
+   auto& s = st_->get(name + ".weight_scale_inv");
+@@ -868,8 +894,9 @@ void benchLayers(int N) {
+   std::vector<ExpertPtrs> ptrs;
+   for (int e = 0; e < c_.n_experts; e++) {
+     std::string ep = m + "experts." + std::to_string(e) + ".";
+-    Lin g = lin(ep + "gate_proj"), u = lin(ep + "up_proj"), d = lin(ep + "down_proj");
+-    FQ_CHECK(g.fp8 && u.fp8 && d.fp8, "experts expected FP8\n");
++    int bits = opt_.expert_bits;
++    Lin g = lin(ep + "gate_proj", bits), u = lin(ep + "up_proj", bits), d = lin(ep + "down_proj", bits);
++    FQ_CHECK(bits || (g.fp8 && u.fp8 && d.fp8), "experts expected FP8\n");
+     auto addr = [](id<MTLBuffer> b, size_t o) { return (uint64_t)b.gpuAddress + o; };
+     ptrs.push_back({addr(g.w, g.wOff), addr(g.s, g.sOff), addr(u.w, u.wOff), addr(u.s, u.sOff), addr(d.w, d.wOff),
+                     addr(d.s, d.sOff)});
+@@ -957,7 +984,7 @@ void benchLayers(int N) {
+     e.run2("quant_fp8_block", bc, br, 256);
+     L.fp8 = true; L.w = qb; L.wOff = 0; L.s = sb; L.sOff = 0; L.scols = bc;
+   };
+-  q(lmHead_);
++  if (!opt_.lm_head_fix) q(lmHead_);
+   for (auto& L : L_) {
+     if (L.full) { q(L.att.q); q(L.att.k); q(L.att.v); q(L.att.o); }
+     else { q(L.lin.qkv); q(L.lin.z); q(L.lin.out); }
+@@ -1131,6 +1158,7 @@ void benchLayers(int N) {
+   }
+   const size_t sper = xcSLen_[0] + xcSLen_[1] + xcSLen_[2];
+   xcScales_ = [dev_ newBufferWithLength:(size_t)NL * E * sper options:MTLResourceStorageModeShared];
++  FQ_CHECK(xcScales_, "cannot allocate expert cache scales\n");
+   owned_.push_back(xcScales_);
+   xcSrc_.resize((size_t)NL * E);
+   for (int l = 0; l < NL; l++)
+@@ -1238,12 +1266,12 @@ void benchLayers(int N) {
+   }
+ }
+ 
+-void MetalModel::xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru) {
++size_t MetalModel::xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru) {
+   xcCand_.clear();
+   for (int s = 0; s < xcSlots_; s++)
+     if (xcTick_[s] < protect) xcCand_.push_back(s);
+-  const size_t m = keys.size();
+-  FQ_CHECK(xcCand_.size() >= m, "expert cache: %zu experts needed at once, pool has %d slots\n", m, xcSlots_);
++  const size_t m = std::min(keys.size(), xcCand_.size());
++  if (!m) return 0;
+   auto first = [&](int a, int b) {
+     bool fa = xcOwner_[a] < 0, fb = xcOwner_[b] < 0;  // free slots first
+     if (fa != fb) return fa;
+@@ -1260,6 +1288,7 @@ void benchLayers(int N) {
+     xcCnt_[keys[j] / E]++;
+     xcTick_[s] = xcPin_[keys[j] / E] ? kPinned : st;
+   }
++  return m;
+ }
+ 
+ void MetalModel::ensureExperts(int layer, const int* ids, int n) {
+@@ -1285,7 +1314,8 @@ void benchLayers(int N) {
+   // the pool misses every time)
+   const bool bulk = n > 64;
+   if (!xcMiss_.empty()) {
+-    xcAssign(xcMiss_, st, st, bulk);
++    FQ_CHECK(xcAssign(xcMiss_, st, st, bulk) == xcMiss_.size(),
++             "expert cache: insufficient unprotected slots for %zu required experts\n", xcMiss_.size());
+     for (int key : xcMiss_) xcPred_[xcSlotOf_[key]] = 0;
+     double t0 = now_s();
+     // one task per weight tensor (1 MB each): the reads of one expert run in parallel (SSD queue depth); own pool,
+@@ -1370,7 +1400,12 @@ void benchLayers(int N) {
+ void MetalModel::xcLaunch(uint64_t protect, bool mru) {
+   if (xcPfKeys_.empty()) return;
+   const int E = c_.n_experts;
+-  xcAssign(xcPfKeys_, protect, ++xcStamp_, mru);
++  // A small pool may hold the current layer but only part of the next one.
++  // Undo pending markers for the rest so demand loading can fetch them later.
++  size_t count = xcAssign(xcPfKeys_, protect, ++xcStamp_, mru);
++  for (size_t i = count; i < xcPfKeys_.size(); ++i) xcSlotOf_[xcPfKeys_[i]] = -1;
++  xcPfKeys_.resize(count);
++  if (!count) return;
+   for (int key : xcPfKeys_) {
+     xcPoint(key / E, key % E, xcSlotOf_[key]);  // read by the GPU only after the wait
+     xcPred_[xcSlotOf_[key]] = !mru;
+@@ -1399,7 +1434,7 @@ void benchLayers(int N) {
+       for (int i = 0; i < 3; i++) {
+         std::string n = (l < c_.n_layers ? "model.language_model.layers." + std::to_string(l) : std::string("mtp.layers.0")) +
+                         ".mlp.experts." + std::to_string(e) + "." + part[i] + ".weight";
+-        auto& t = st_->get(n);
++        auto& t = st_->get(expertKey(n));
+         FQ_CHECK(t.nbytes == xcLen_[i], "expert cache: %s has an unexpected size\n", n.c_str());
+         src[(size_t)l * E + e].file[i] = t.file;
+         src[(size_t)l * E + e].off[i] = t.file_offset;
+@@ -1505,7 +1540,9 @@ void benchLayers(int N) {
+   }
+   for (id<MTLBuffer> b : gpuBufs_) m.weights_gpu += b.length;
+   m.weights_cpu = files > m.weights_gpu ? files - m.weights_gpu : 0;
+-  for (id<MTLBuffer> b : owned_) m.weights_requant += b.length;
++  for (id<MTLBuffer> b : owned_)
++    if (b != xcScales_) m.weights_requant += b.length;
++  m.expert_scales = xcScales_.length;
+   auto sum = [](const std::vector<id<MTLBuffer>>& v) {
+     size_t n = 0;
+     for (id<MTLBuffer> b : v) if (b) n += b.length;
+@@ -1628,6 +1665,12 @@ void benchLayers(int N) {
+ // ------------------------------------------------------------------ building blocks
+ void MetalModel::linear(const Enc& e, const Lin& L, id<MTLBuffer> x, size_t xOff, id<MTLBuffer> y, size_t yOff,
+                         int T) {
++  if (L.bits) {  // per-expert prefill fallback on GPUs without tensor ops
++    e.buf(L.w, L.wOff, 0); e.buf(x, xOff, 1); e.buf(y, yOff, 2); e.buf(L.s, L.sOff, 3);
++    e.u32(L.rows, 4); e.u32(L.cols, 5); e.u32(L.bits, 6);
++    e.run2("gemv_packed", (L.rows + 7) / 8, T, 256);
++    return;
++  }
+   if (T >= 8) {
+     e.buf(x, xOff, 0); e.buf(L.w, L.wOff, 1); e.buf(y, yOff, 2);
+     e.bytes(GemmArgs{(uint32_t)T, (uint32_t)L.rows, (uint32_t)L.cols, (uint32_t)L.scols, L.fp8 ? 1u : 0u}, 3);
+@@ -1836,7 +1879,7 @@ void benchLayers(int N) {
+     e.run("router_topk", T, 256);
+     if (xc_ && !xcSyncFree(moeLayer_)) xcSync(cb, e, T * (c.top_k + 1), xcPredictEnc(e, T));
+     MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k + 1, (uint32_t)m.gate[0].scols,
+-              (uint32_t)m.down[0].scols, 0, (uint32_t)T};
++              (uint32_t)m.down[0].scols, 0, (uint32_t)T, 0};
+     e.buf(m.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bMixed, 0, 2); e.buf(bMoeH, 0, 3); e.bytes(a, 4);
+     e.run("moe_gate_up", (T * a.K * c.moe_inter + 7) / 8, 256);
+     e.buf(m.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bWts, 0, 2); e.buf(bMoeH, 0, 3); e.buf(bY, 0, 4); e.bytes(a, 5);
+@@ -1846,7 +1889,7 @@ void benchLayers(int N) {
+   sharedExpert(e, m, T, true);  // also router logits + top-k
+   if (xc_ && !xcSyncFree(moeLayer_)) xcSync(cb, e, T * c.top_k, xcPredictEnc(e, T));
+   MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k, (uint32_t)m.gate[0].scols,
+-            (uint32_t)m.down[0].scols, 1, (uint32_t)T};
++            (uint32_t)m.down[0].scols, 1, (uint32_t)T, m.gate[0].bits};
+   e.group();
+   linear(e, m.shDown, bSG, 0, bY, 0, T);
+   e.buf(m.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bMixed, 0, 2); e.buf(bMoeH, 0, 3); e.bytes(a, 4);
+@@ -1932,7 +1975,7 @@ void benchLayers(int N) {
+     }
+     passTile.push_back(nt);
+     MoeArgs a{(uint32_t)hs, (uint32_t)I, (uint32_t)K, (uint32_t)m.gate[0].scols, (uint32_t)m.down[0].scols, 0,
+-              (uint32_t)T};
++              (uint32_t)T, m.gate[0].bits};
+     e.buf(m.table, 0, 0); e.buf(bTilesE, 0, 1); e.buf(bIdxE, 0, 2); e.buf(bMixed, 0, 3); e.buf(bMoeHG, 0, 4);
+     e.bytes(a, 5);
+     e.run2("moe_gu_tc", I / 64, nt, 128);
+diff --git a/cpp/src/model.h b/cpp/src/model.h
+index 8e23c60..f4b2202 100644
+--- a/cpp/src/model.h
++++ b/cpp/src/model.h
+@@ -85,6 +85,8 @@ struct Options {
+   int snapshots = 6;        // Metal: prefix-cache snapshot slots
+   int lanes = 2;            // Metal: attention-cache lanes (memory is committed only where written)
+   bool vision = true;       // Metal: load the vision tower (if the checkpoint has one)
++  int expert_bits = 0;  // 0: checkpoint FP8; 4/6: packed routed experts
++  bool lm_head_fix = false;
+   double expert_cache_gb = 0;  // Metal: > 0 keeps the routed experts in a pool of this size, loaded on demand
+   std::string expert_cache_dir;  // Metal: where the expert file goes (empty: ~/Library/Caches/fastqwen; "none": shards)
+   bool pin_weights = false;      // Metal: wire the resident layers' weights (mlock) so macOS cannot evict them
+@@ -110,12 +112,13 @@ struct MemInfo {
+   size_t state = 0;            // recurrent states, speculative checkpoints, prefix snapshot
+   size_t other = 0;            // scratch activations, small weight vectors, tables
+   size_t expert_cache = 0, expert_cache_cap = 0;  // expert pool: filled / capacity (0 = all experts mapped)
++  size_t expert_scales = 0;  // always-resident scales for the expert cache
+   long expert_hits = 0, expert_loads = 0;          // per (MoE call, expert): found in the pool / read from SSD
+   double expert_load_s = 0;                        // time spent reading experts
+   size_t gpu_allocated = 0;    // MTLDevice.currentAllocatedSize
+   size_t gpu_budget = 0;       // MTLDevice.recommendedMaxWorkingSetSize
+   int ctx_used = 0, ctx_max = 0;
+-  size_t owned() const { return weights_requant + kv_capacity + state + other + expert_cache; }
++  size_t owned() const { return weights_requant + kv_capacity + state + other + expert_cache + expert_scales; }
+ };
+ 
+ // Common interface of the CPU (NEON/Accelerate) and GPU (Metal) engines.
+diff --git a/cpp/src/safetensors.cpp b/cpp/src/safetensors.cpp
+index f8109bc..b7adabe 100644
+--- a/cpp/src/safetensors.cpp
++++ b/cpp/src/safetensors.cpp
+@@ -18,12 +18,23 @@ SafeTensors::SafeTensors(const std::string& dir) {
+   char err[512] = {0};
+   rs_ = fq_store_open(dir.c_str(), err, sizeof err);
+   FQ_CHECK(rs_, "%s\n", err);
+-  for (size_t i = 0, n = fq_store_nfiles(rs_); i < n; i++) {
++  indexNewFiles(0, "");
++}
++
++void SafeTensors::addFile(const std::string& path, const std::string& prefix) {
++  size_t start = fq_store_ntensors(rs_);
++  char err[512] = {0};
++  FQ_CHECK(fq_store_append(rs_, path.c_str(), err, sizeof err) == 0, "%s\n", err);
++  indexNewFiles(start, prefix);
++}
++
++void SafeTensors::indexNewFiles(size_t firstTensor, const std::string& prefix) {
++  for (size_t i = files_.size(), n = fq_store_nfiles(rs_); i < n; i++) {
+     FqFile f;
+     FQ_CHECK(fq_store_file(rs_, i, &f) == 0, "shard %zu\n", i);
+     files_.push_back({f.path, (uint8_t*)f.base, f.size, f.mapped});
+   }
+-  for (size_t i = 0, n = fq_store_ntensors(rs_); i < n; i++) {
++  for (size_t i = firstTensor, n = fq_store_ntensors(rs_); i < n; i++) {
+     FqTensor x;
+     FQ_CHECK(fq_store_tensor(rs_, i, &x) == 0, "tensor %zu\n", i);
+     TensorRef t;
+@@ -33,7 +44,7 @@ SafeTensors::SafeTensors(const std::string& dir) {
+     t.file_offset = x.offset;
+     t.nbytes = x.nbytes;
+     t.data = files_[x.file].base + x.offset;
+-    map_[std::string((const char*)x.name, x.name_len)] = t;
++    map_[prefix + std::string((const char*)x.name, x.name_len)] = t;
+   }
+ }
+ 
+diff --git a/cpp/src/safetensors.h b/cpp/src/safetensors.h
+index 3c407de..dfb88ff 100644
+--- a/cpp/src/safetensors.h
++++ b/cpp/src/safetensors.h
+@@ -30,6 +30,7 @@ class SafeTensors {
+  public:
+   explicit SafeTensors(const std::string& dir);
+   ~SafeTensors();
++  void addFile(const std::string& path, const std::string& prefix = "");
+   bool has(const std::string& name) const { return map_.count(name) != 0; }
+   const TensorRef& get(const std::string& name) const;
+   const std::map<std::string, TensorRef>& all() const { return map_; }
+@@ -46,6 +47,7 @@ class SafeTensors {
+   const FqStore* rs() const { return rs_; }
+ 
+  private:
++  void indexNewFiles(size_t firstTensor, const std::string& prefix);
+   FqStore* rs_ = nullptr;
+   std::vector<File> files_;
+   std::map<std::string, TensorRef> map_;
+diff --git a/cpp/src/weight_variants.cpp b/cpp/src/weight_variants.cpp
+new file mode 100644
+index 0000000..32e7c85
+--- /dev/null
++++ b/cpp/src/weight_variants.cpp
+@@ -0,0 +1,277 @@
++#include "weight_variants.h"
++
++#define ACCELERATE_NEW_LAPACK
++#include <Accelerate/Accelerate.h>
++#include <CommonCrypto/CommonDigest.h>
++#include <curl/curl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <bit>
++#include <filesystem>
++#include <fstream>
++#include <regex>
++
++#include "json.h"
++
++namespace fq {
++namespace {
++namespace fs = std::filesystem;
++
++// Publish complete files by rename. Concurrent writers use private temporary files.
++// Completed shards survive interruptions and can be reused on the next invocation.
++struct TempFile {
++  fs::path path;
++  explicit TempFile(const fs::path& dest) {
++    fs::create_directories(dest.parent_path());
++    std::string tmp = dest.string() + ".tmp-XXXXXX";
++    int fd = mkstemp(tmp.data());
++    if (fd < 0) throw std::runtime_error("cannot create temporary file for " + dest.string());
++    close(fd);
++    path = tmp;
++  }
++  ~TempFile() { unlink(path.c_str()); }
++};
++
++std::string hex(const unsigned char* bytes, size_t n) {
++  static const char digits[] = "0123456789abcdef";
++  std::string s;
++  for (size_t i = 0; i < n; ++i) { s += digits[bytes[i] >> 4]; s += digits[bytes[i] & 15]; }
++  return s;
++}
++
++// Include every source shard because block scales may be in another shard.
++std::string sourceId(const SafeTensors& st, int onlyFile = -1) {
++  std::string signature;
++  for (size_t i = 0; i < st.files().size(); ++i) {
++    if (onlyFile >= 0 && i != (size_t)onlyFile) continue;
++    const auto& f = st.files()[i];
++    struct stat s;
++    if (stat(f.path.c_str(), &s) != 0) throw std::runtime_error("cannot stat " + f.path);
++    signature += fs::path(f.path).filename().string() + "/" + std::to_string(s.st_size) + "/" +
++                 std::to_string(s.st_mtimespec.tv_sec) + "/" + std::to_string(s.st_mtimespec.tv_nsec) + "\n";
++  }
++  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++  CC_SHA256(signature.data(), (CC_LONG)signature.size(), digest);
++  return hex(digest, 16);
++}
++
++void matrixHeader(Json& header, const std::string& key, const char* dtype, size_t rows, size_t cols,
++                  size_t elemBytes, size_t& offset) {
++  Json entry = Json::object();
++  entry.set("dtype", Json::string(dtype));
++  Json shape = Json::array(), offsets = Json::array();
++  shape.push(Json::number(rows)); shape.push(Json::number(cols));
++  offsets.push(Json::number(offset));
++  offset += rows * cols * elemBytes;
++  offsets.push(Json::number(offset));
++  entry.set("shape", std::move(shape));
++  entry.set("data_offsets", std::move(offsets));
++  header.obj.emplace_back(key, std::move(entry));
++}
++
++std::ofstream beginShard(const fs::path& path, const Json& header) {
++  std::ofstream out;
++  out.exceptions(std::ios::failbit | std::ios::badbit);
++  out.open(path, std::ios::binary);
++  std::string h = header.dump();
++  h.resize((h.size() + 7) / 8 * 8, ' ');
++  uint64_t n = h.size();
++  out.write(reinterpret_cast<const char*>(&n), 8);
++  out.write(h.data(), h.size());
++  return out;
++}
++
++// Each row has one symmetric F32 scale per 64 columns. Four consecutive unsigned
++// offset-binary codes occupy 2 (Q4) or 3 (Q6) little-endian bytes.
++struct Quantizer {
++  int bits, midpoint;
++  uint8_t codes[127][256]{};
++  float steps[127]{};
++  explicit Quantizer(int width) : bits(width), midpoint(1 << (bits - 1)) {
++    for (int peak = 0; peak < 127; ++peak) {
++      steps[peak] = fp8e4m3_to_f32(peak) / (midpoint - 1);
++      for (int b = 0; b < 256; ++b) {
++        if ((b & 127) > peak) continue;
++        codes[peak][b] = midpoint + (peak ? (int)std::nearbyint(fp8e4m3_to_f32(b) / steps[peak]) : 0);
++      }
++    }
++  }
++
++  void write(std::ofstream& out, const TensorRef& w, const TensorRef& s) const {
++    size_t rows = w.shape[0], cols = w.shape[1], groups = (cols + 63) / 64;
++    std::vector<float> scales(rows * groups);
++    std::vector<uint8_t> packed(rows * cols * bits / 8);
++    const float* srcScales = reinterpret_cast<const float*>(s.data);
++    for (size_t r = 0; r < rows; ++r) {
++      for (size_t col = 0; col < cols; col += 64) {
++        const uint8_t* src = w.data + r * cols + col;
++        size_t n = std::min<size_t>(64, cols - col);
++        uint8_t peak = 0;
++        for (size_t k = 0; k < n; ++k) peak = std::max(peak, (uint8_t)(src[k] & 127));
++        if (peak == 127) throw std::runtime_error("non-finite FP8 expert weight");
++        float scale = srcScales[(r / 128) * s.shape[1] + col / 128];
++        if (!std::isfinite(scale)) throw std::runtime_error("non-finite FP8 expert scale");
++        scales[r * groups + col / 64] = steps[peak] * scale;
++        auto* dst = packed.data() + (r * cols + col) * bits / 8;
++        const auto* lut = codes[peak];
++        for (size_t k = 0; k < n; k += 4) {
++          uint32_t v = lut[src[k]] | (lut[src[k + 1]] << bits) | (lut[src[k + 2]] << (2 * bits)) |
++                       (lut[src[k + 3]] << (3 * bits));
++          *dst++ = v; *dst++ = v >> 8;
++          if (bits == 6) *dst++ = v >> 16;
++        }
++      }
++    }
++    out.write(reinterpret_cast<const char*>(packed.data()), packed.size());
++    out.write(reinterpret_cast<const char*>(scales.data()), scales.size() * sizeof(float));
++  }
++};
++
++void writeExperts(const SafeTensors& st, const std::vector<std::string>& keys, const Quantizer& q,
++                  const fs::path& dest) {
++  Json header = Json::object();
++  size_t offset = 0;
++  for (const auto& key : keys) {
++    const auto& w = st.get(key);
++    if (w.dtype != DType::F8_E4M3 || w.shape.size() != 2 || w.shape[0] <= 0 ||
++        w.shape[1] <= 0 || w.shape[1] % 16 || w.nbytes != (size_t)w.numel())
++      throw std::runtime_error("expected a row-aligned FP8 expert matrix: " + key);
++    size_t rows = w.shape[0], cols = w.shape[1];
++    const auto& s = st.get(key + "_scale_inv");
++    if (s.dtype != DType::F32 || s.shape != std::vector<int64_t>{(w.shape[0] + 127) / 128, (w.shape[1] + 127) / 128}
++        || s.nbytes != (size_t)s.numel() * 4)
++      throw std::runtime_error("invalid FP8 block scales for " + key);
++    matrixHeader(header, key, "U8", rows, cols * q.bits / 8, 1, offset);
++    matrixHeader(header, key + "_scale", "F32", rows, (cols + 63) / 64, 4, offset);
++  }
++  TempFile tmp(dest);
++  auto out = beginShard(tmp.path, header);
++  for (const auto& key : keys) q.write(out, st.get(key), st.get(key + "_scale_inv"));
++  out.close();
++  fs::rename(tmp.path, dest);
++}
++}  // namespace
++
++void prepareExperts(SafeTensors& st, const std::string& dir, int bits, bool write) {
++  if (bits != 4 && bits != 6) throw std::runtime_error("expert width must be 4 or 6");
++  const std::string variant = "q" + std::to_string(bits);
++  const auto root = fs::path(dir) / ".fastqwen" / ("experts-v1-" + variant + "-" + sourceId(st));
++  static const std::regex expert(R"((model\.language_model|mtp)\.layers\.[0-9]+\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj\.weight)");
++  std::map<int, std::vector<std::string>> shards;
++  for (const auto& [key, t] : st.all())
++    if (std::regex_match(key, expert)) shards[t.file].push_back(key);
++  if (shards.empty()) throw std::runtime_error("no routed expert weights found in " + dir);
++  Quantizer q(bits);
++  for (auto& [file, keys] : shards) {
++    const auto path = root / fs::path(st.files()[file].path).filename();
++    if (!fs::exists(path)) {
++      if (!write) throw std::runtime_error("missing " + path.string() + "; run fastqwen quantize --bits " +
++                                           std::to_string(bits) + " for this model first");
++      fprintf(stderr, "[fastqwen] packing %zu expert matrices into %s\n", keys.size(), path.c_str());
++      std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
++        return st.get(a).file_offset < st.get(b).file_offset;
++      });
++      writeExperts(st, keys, q, path);
++    }
++    st.addFile(path.string(), variant + ".");
++  }
++  fprintf(stderr, "[fastqwen] Q%d routed expert shards: %s\n", bits, root.c_str());
++}
++
++namespace {
++constexpr char kAdapterRevision[] = "b34eb577a3a488f593a992c8f7a2f82cbf940a67";
++constexpr char kAdapterSha[] = "44c9f9d63173599aee0dc6cde6e71a9063450079a50f1046540afb52ec2b6ba7";
++constexpr size_t kAdapterBytes = 18527454;
++
++bool validAdapter(const fs::path& path) {
++  if (!fs::exists(path) || fs::file_size(path) != kAdapterBytes) return false;
++  std::ifstream in(path, std::ios::binary);
++  std::vector<char> bytes(kAdapterBytes);
++  if (!in.read(bytes.data(), bytes.size())) return false;
++  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++  CC_SHA256(bytes.data(), (CC_LONG)bytes.size(), digest);
++  return hex(digest, sizeof digest) == kAdapterSha;
++}
++
++void fetchAdapter(const fs::path& dest) {
++  if (validAdapter(dest)) return;
++  TempFile tmp(dest);
++  std::string url = std::string("https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA/resolve/") +
++                    kAdapterRevision + "/peft/adapter_model.safetensors";
++  std::unique_ptr<FILE, decltype(&fclose)> file(fopen(tmp.path.c_str(), "wb"), fclose);
++  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
++  if (!file || !curl) throw std::runtime_error("cannot start lm_head adapter download");
++  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
++  curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
++  curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
++  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 30L);
++  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 300L);
++  curl_easy_setopt(curl.get(), CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)kAdapterBytes);
++  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, file.get());
++  fprintf(stderr, "[fastqwen] downloading multilingual lm_head adapter (17.7 MiB)\n");
++  CURLcode rc = curl_easy_perform(curl.get());
++  if (rc != CURLE_OK) throw std::runtime_error(std::string("lm_head download: ") + curl_easy_strerror(rc));
++  file.reset();
++  if (!validAdapter(tmp.path)) throw std::runtime_error("lm_head adapter checksum mismatch");
++  fs::rename(tmp.path, dest);
++}
++
++void unpackBF16(const uint16_t* src, float* dst, size_t count) {
++  for (size_t i = 0; i < count; ++i) dst[i] = bf16_to_f32(src[i]);
++}
++
++void mergeHead(const TensorRef& base, const fs::path& adapterDir, const fs::path& dest) {
++  SafeTensors adapter(adapterDir.string());
++  const auto& a = adapter.get("base_model.model.lm_head.lora_A.weight");
++  const auto& b = adapter.get("base_model.model.lm_head.lora_B.weight");
++  constexpr int rank = 37, batch = 256;  // pinned PEFT adapter has alpha / rank = 1
++  int rows = (int)base.shape[0], cols = (int)base.shape[1];
++  if (a.dtype != DType::BF16 || b.dtype != DType::BF16 || a.shape != std::vector<int64_t>{rank, cols} ||
++      b.shape != std::vector<int64_t>{rows, rank} || a.nbytes != (size_t)rank * cols * 2 ||
++      b.nbytes != (size_t)rows * rank * 2) throw std::runtime_error("incompatible lm_head adapter");
++  Json header = Json::object();
++  size_t offset = 0;
++  matrixHeader(header, "lm_head.weight", "BF16", rows, cols, 2, offset);
++  TempFile tmp(dest);
++  auto out = beginShard(tmp.path, header);
++  std::vector<float> left(batch * rank), right(rank * cols), block(batch * cols);
++  std::vector<uint16_t> merged(batch * cols);
++  unpackBF16((const uint16_t*)a.data, right.data(), right.size());
++  for (int r = 0; r < rows; r += batch) {
++    int n = std::min(batch, rows - r);
++    unpackBF16((const uint16_t*)b.data + (size_t)r * rank, left.data(), n * rank);
++    unpackBF16((const uint16_t*)base.data + (size_t)r * cols, block.data(), n * cols);
++    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n, cols, rank, 1.f, left.data(), rank,
++                right.data(), cols, 1.f, block.data(), cols);
++    for (int i = 0; i < n * cols; ++i) {
++      uint32_t v = std::bit_cast<uint32_t>(block[i]);
++      merged[i] = (v + 0x7fffu + ((v >> 16) & 1)) >> 16;  // BF16 round-to-nearest-even
++    }
++    out.write((const char*)merged.data(), n * cols * 2);
++  }
++  out.close();
++  fs::rename(tmp.path, dest);
++}
++}  // namespace
++
++void loadFixedHead(SafeTensors& st, const std::string& dir) {
++  const auto& base = st.get("lm_head.weight");
++  if (base.dtype != DType::BF16 || base.shape != std::vector<int64_t>{248320, 2048} ||
++      base.nbytes != (size_t)248320 * 2048 * 2)
++    throw std::runtime_error("--lm-head-fix requires the Qwen4-35B-A3B BF16 lm_head");
++  const auto root = fs::path(dir) / ".fastqwen" / ("lm-head-" + std::string(kAdapterRevision));
++  const auto head = root / (sourceId(st, base.file) + ".safetensors");
++  if (!fs::exists(head)) {
++    const auto adapters = root / "adapter";
++    fetchAdapter(adapters / "adapter_model.safetensors");
++    mergeHead(base, adapters, head);
++  }
++  st.addFile(head.string(), "fixed.");
++  const auto& fixed = st.get("fixed.lm_head.weight");
++  if (fixed.dtype != base.dtype || fixed.shape != base.shape || fixed.nbytes != base.nbytes)
++    throw std::runtime_error("invalid cached lm_head: " + head.string());
++  fprintf(stderr, "[fastqwen] using multilingual lm_head: %s\n", head.c_str());
++}
++}  // namespace fq
+diff --git a/cpp/src/weight_variants.h b/cpp/src/weight_variants.h
+new file mode 100644
+index 0000000..ec375de
+--- /dev/null
++++ b/cpp/src/weight_variants.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include "safetensors.h"
++
++namespace fq {
++
++// Store packed weights in separate shards under DIR/.fastqwen and map only the selected variant.
++void prepareExperts(SafeTensors& tensors, const std::string& dir, int bits, bool write);
++void loadFixedHead(SafeTensors& tensors, const std::string& dir);
++}  // namespace fq
+diff --git a/metal/kernels.metal b/metal/kernels.metal
+index 230937f..393cb91 100644
+--- a/metal/kernels.metal
++++ b/metal/kernels.metal
+@@ -237,7 +237,38 @@ struct ExpertPtrs {
+   device const uchar* u; device const float* us;
+   device const uchar* d; device const float* ds;
+ };
+-struct MoeArgs { uint hidden; uint inter; uint K; uint gscols; uint dscols; uint accum; uint T; };  // K = slots per token
++struct MoeArgs { uint hidden; uint inter; uint K; uint gscols; uint dscols; uint accum; uint T; uint bits; };  // K = slots per token
++
++// Q4/Q6 experts use offset-binary codes packed low bits first and one F32 scale per 64 columns.
++inline float4 unpack4(device const uchar* p, uint bits) {
++  uint v = uint(p[0]) | (uint(p[1]) << 8);
++  if (bits == 6) v |= uint(p[2]) << 16;
++  uint4 codes = (uint4(v) >> (uint4(0, 1, 2, 3) * bits)) & ((1u << bits) - 1);
++  return float4(codes) - float(1u << (bits - 1));
++}
++
++inline float packed_dot(device const uchar* w, device const float* scales, device const float* x,
++                        uint row, uint cols, uint bits, uint lane) {
++  w += (ulong)row * cols * bits / 8;
++  scales += row * ((cols + 63) / 64);
++  float acc = 0;
++  for (uint k = lane * 4; k < cols; k += 32 * 4) {
++    float4 q = unpack4(w + k * bits / 8, bits);
++    acc += dot(q, *(device const float4*)(x + k)) * scales[k / 64];
++  }
++  return acc;
++}
++
++kernel void gemv_packed(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
++                        device float* y [[buffer(2)]], device const float* scales [[buffer(3)]],
++                        constant uint& rows [[buffer(4)]], constant uint& cols [[buffer(5)]],
++                        constant uint& bits [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
++                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  uint row = tg.x * 8 + sg;
++  if (row >= rows) return;
++  float sum = simd_sum(packed_dot(w, scales, x + (ulong)tg.y * cols, row, cols, bits, lane));
++  if (lane == 0) y[(ulong)tg.y * rows + row] = sum;
++}
+ 
+ // H[k][i] = silu(gate_k[i] . x) * (up_k[i] . x)   for the K routed experts (activation fused)
+ kernel void moe_gate_up(device const ExpertPtrs* tab [[buffer(0)]], device const uint* ids [[buffer(1)]],
+@@ -252,6 +283,12 @@ kernel void moe_gate_up(device const ExpertPtrs* tab [[buffer(0)]], device const
+   uint t = tk / a.K;
+   X += (ulong)t * a.hidden;
+   ExpertPtrs p = tab[ids[tk]];
++  if (a.bits) {
++    float g = simd_sum(packed_dot(p.g, p.gs, X, r, a.hidden, a.bits, lane));
++    float u = simd_sum(packed_dot(p.u, p.us, X, r, a.hidden, a.bits, lane));
++    if (lane == 0) H[tk * I + r] = silu(g) * u;
++    return;
++  }
+   device const uint2* g4 = (device const uint2*)(p.g + (ulong)r * a.hidden);
+   device const uint2* u4 = (device const uint2*)(p.u + (ulong)r * a.hidden);
+   device const float* gs = p.gs + (r / 128) * a.gscols;
+@@ -290,6 +327,10 @@ kernel void moe_down(device const ExpertPtrs* tab [[buffer(0)]], device const ui
+   float tot = 0;  // per-lane partial; a single simd_sum at the end
+   for (uint k = 0; k < a.K; k++) {
+     ExpertPtrs p = tp[k];
++    if (a.bits) {
++      tot += wk[k] * packed_dot(p.d, p.ds, H + k * I, r, I, a.bits, lane);
++      continue;
++    }
+     device const uint2* w4 = (device const uint2*)(p.d + (ulong)r * I);
+     device const float* srow = p.ds + (r / 128) * a.dscols;
+     device const float4* h4 = (device const float4*)(H + k * I);
+@@ -302,7 +343,7 @@ kernel void moe_down(device const ExpertPtrs* tab [[buffer(0)]], device const ui
+     tot += wk[k] * acc;
+   }
+   tot = simd_sum(tot);
+-  if (lane == 0) Y[r] = (a.accum ? Y[r] : 0.0f) + tot * FP8_FIX;
++  if (lane == 0) Y[r] = (a.accum ? Y[r] : 0.0f) + tot * (a.bits ? 1.0f : FP8_FIX);
+ }
+ 
+ // softmax over E router logits, top-K (ties -> lower index), renormalise
+@@ -1744,12 +1785,17 @@ inline void moe_load_x(threadgroup half* Xs, device const float* X, device const
+   }
+ }
+ inline void moe_load_w(threadgroup half* Ws, device const uchar* W, device const float* S, uint scols, uint r0,
+-                       uint R, uint k0, uint K, uint tid) {
++                       uint R, uint k0, uint K, uint tid, uint bits) {
+   constexpr uint BR = 64, BK = 64, NT = 128;
+   for (uint e = tid; e < BR * BK / 8; e += NT) {
+     uint row = e / (BK / 8), col = (e % (BK / 8)) * 8, r = r0 + row, k = k0 + col;
+     half4 h0 = 0, h1 = 0;
+-    if (r < R && k < K) {
++    if (bits && r < R && k < K) {
++      device const uchar* ptr = W + ((ulong)r * K + k) * bits / 8;
++      float s = S[r * scols + k / 64];
++      h0 = half4(unpack4(ptr, bits) * s);
++      h1 = half4(unpack4(ptr + bits / 2, bits) * s);
++    } else if (r < R && k < K) {
+       float s = S[(r / 128) * scols + k / 128] * FP8_FIX;
+       uint2 w = *(device const uint2*)(W + (ulong)r * K + k);
+       h0 = half4(fp8x4(w.x) * s);
+@@ -1782,8 +1828,8 @@ kernel void moe_gu_tc(device const ExpertPtrs* tab [[buffer(0)]], device const M
+   uint r0 = tgp.x * BR, K = a.hidden;
+   for (uint k0 = 0; k0 < K; k0 += BK) {
+     moe_load_x<true>(Xs, X, idx, tl, k0, K, tid);
+-    moe_load_w(Gs, p.g, p.gs, a.gscols, r0, a.inter, k0, K, tid);
+-    moe_load_w(Us, p.u, p.us, a.gscols, r0, a.inter, k0, K, tid);
++    moe_load_w(Gs, p.g, p.gs, a.gscols, r0, a.inter, k0, K, tid, a.bits);
++    moe_load_w(Us, p.u, p.us, a.gscols, r0, a.inter, k0, K, tid, a.bits);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     op.run(tX, tG, cG);
+     op.run(tX, tU, cU);
+@@ -1817,7 +1863,7 @@ kernel void moe_dn_tc(device const ExpertPtrs* tab [[buffer(0)]], device const M
+   uint r0 = tgp.x * BR, K = a.inter;
+   for (uint k0 = 0; k0 < K; k0 += BK) {
+     moe_load_x<false>(Xs, H, nullptr, tl, k0, K, tid);
+-    moe_load_w(Ws, p.d, p.ds, a.dscols, r0, a.hidden, k0, K, tid);
++    moe_load_w(Ws, p.d, p.ds, a.dscols, r0, a.hidden, k0, K, tid, a.bits);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     op.run(tX, tW, cT);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+diff --git a/rust/fq-rs/src/ffi.rs b/rust/fq-rs/src/ffi.rs
+index 7813dc7..80ad350 100644
+--- a/rust/fq-rs/src/ffi.rs
++++ b/rust/fq-rs/src/ffi.rs
+@@ -57,6 +57,17 @@ pub extern "C" fn fq_store_open(dir: *const c_char, err: *mut c_char, errlen: us
+     }
+ }
+ 
++#[no_mangle]
++pub extern "C" fn fq_store_append(s: *mut Store, path: *const c_char, err: *mut c_char, errlen: usize) -> c_int {
++    let Some(store) = (unsafe { s.as_mut() }) else { return -1 };
++    if path.is_null() { return -1; }
++    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
++    match store.append(Path::new(path.as_ref())) {
++        Ok(()) => 0,
++        Err(e) => { set_err(err, errlen, &e); -1 }
++    }
++}
++
+ #[no_mangle]
+ pub extern "C" fn fq_store_free(s: *mut Store) {
+     if !s.is_null() {
+diff --git a/rust/fq-rs/src/st.rs b/rust/fq-rs/src/st.rs
+index bcb9e7f..1a54017 100644
+--- a/rust/fq-rs/src/st.rs
++++ b/rust/fq-rs/src/st.rs
+@@ -112,6 +112,15 @@ pub struct Store {
+ const MAX_HEADER: u64 = 512 << 20;
+ 
+ impl Store {
++    /// Add a validated variant shard to the same residency address space as the checkpoint.
++    pub fn append(&mut self, path: &Path) -> Result<(), String> {
++        let mapping = Mapping::open(path)?;
++        let tensors = parse_header(mapping.bytes(), self.files.len()).map_err(|e| format!("{}: {e}", path.display()))?;
++        self.files.push(mapping);
++        self.tensors.extend(tensors);
++        Ok(())
++    }
++
+     /// Map every `*.safetensors` file of `dir` (sorted by name) and index its tensors.
+     pub fn open(dir: &Path) -> Result<Store, String> {
+         let mut names: Vec<PathBuf> = std::fs::read_dir(dir)

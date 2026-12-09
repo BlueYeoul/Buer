@@ -2,6 +2,7 @@
 
 use crate::backends::{which, External, Fastqwen, Job, Lfm, Server};
 use crate::mem::{self, MB};
+use crate::qwen;
 use crate::sched::{Backend, Policy, Scheduler};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelsConfig {
-    /// Memory the models may use together. Default: physical memory minus `reserve_gb` minus 8 GB for apps.
+    /// Automatic budgets keep the system reserve and an app allowance of up to 8 GiB.
     #[serde(default)]
     pub budget_gb: Option<f64>,
     /// System memory the scheduler keeps free (it unloads idle models below this).
@@ -180,7 +181,7 @@ pub fn managed_fastqwen(bin: &Path, model: &Path, base: &str) -> ModelEntry {
         kind: "llm".into(),
         enabled: true,
         note: Some("Main LLM (fastqwen, installed by install.sh). Buer starts it, releases its deepest layers when memory is needed (restored on the next request), stops it only if that is not enough, and restarts it if it crashes.".into()),
-        policy: Policy { cost_mb: 40_000, priority: 10, idle_secs: 0, pinned: false, transient: false },
+        policy: Policy { cost_mb: qwen::FP8_MB, priority: 10, idle_secs: 0, pinned: false, transient: false },
         backend: BackendConfig::Fastqwen {
             url,
             keep_layers: default_keep(),
@@ -199,6 +200,24 @@ pub fn lfm_socket() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
     let uid = std::fs::metadata(home).map(|m| m.uid()).unwrap_or(501);
     PathBuf::from(format!("/tmp/lfmd-{uid}.sock"))
+}
+
+impl ModelEntry {
+    pub fn qwen_model_env(&self) -> Option<&str> {
+        match &self.backend {
+            BackendConfig::Server { env, .. } => env.get("FASTQWEN_MODEL").map(String::as_str),
+            _ => None,
+        }
+    }
+
+    pub fn qwen_command(&self) -> Option<(&[String], Option<&Path>)> {
+        if self.name != "qwen" { return None; }
+        match &self.backend {
+            BackendConfig::Fastqwen { cmd: Some(cmd), cwd, .. } | BackendConfig::Server { cmd, cwd, .. }
+                if qwen::is_serve(cmd) => Some((cmd, cwd.as_deref())),
+            _ => None,
+        }
+    }
 }
 
 impl ModelsConfig {
@@ -297,10 +316,25 @@ impl ModelsConfig {
     }
 
     pub fn budget_bytes(&self) -> u64 {
+        self.budget_for(mem::physical_bytes())
+    }
+
+    fn budget_for(&self, physical: u64) -> u64 {
         match self.budget_gb {
             Some(g) => (g * 1024.0) as u64 * MB,
-            None => mem::physical_bytes().saturating_sub(((self.reserve_gb + 8.0) * 1024.0) as u64 * MB),
+            None => {
+                let usable = physical.saturating_sub(self.reserve_bytes());
+                let normal = usable.saturating_sub(8192 * MB);
+                if self.models.iter().any(|m| m.enabled && m.qwen_command().is_some()) {
+                    normal.max(usable.min(qwen::MIN_STREAM_MB * MB))
+                } else { normal }
+            }
         }
+    }
+
+    pub fn qwen_budget(&self) -> u64 {
+        let physical = mem::physical_bytes();
+        self.budget_for(physical).min(physical.saturating_sub(self.reserve_bytes()))
     }
 
     pub fn reserve_bytes(&self) -> u64 {
@@ -313,10 +347,16 @@ impl ModelsConfig {
 
     /// Build the scheduler. `builtin` supplies backends for `type: builtin` entries.
     pub fn build(&self, home: &Path, builtin: &dyn Fn(&str) -> Option<Arc<dyn Backend>>) -> Arc<Scheduler> {
-        let s = Scheduler::new(self.budget_bytes(), self.reserve_bytes(), Box::new(crate::MacMemory));
+        let budget = self.budget_bytes();
+        let qwen_budget = self.qwen_budget();
+        let s = Scheduler::new(budget, self.reserve_bytes(), Box::new(crate::MacMemory));
         let logs = home.join("logs");
         let _ = std::fs::create_dir_all(&logs);
         for m in self.models.iter().filter(|m| m.enabled) {
+            let mut policy = m.policy.clone();
+            let configure = |sv: &mut Server, cost: &mut u64| {
+                if m.qwen_command().is_some() { sv.prepare_qwen = qwen::configure(&mut sv.cmd, cost, qwen_budget, m.qwen_model_env()); }
+            };
             let backend: Option<Arc<dyn Backend>> = match &m.backend {
                 BackendConfig::Builtin => builtin(&m.name),
                 BackendConfig::Lfm { socket, warm } => Some(Arc::new(Lfm {
@@ -333,6 +373,7 @@ impl ModelsConfig {
                     sv.log = Some(logs.join(format!("{}.log", m.name)));
                     sv.adopt = *adopt;
                     sv.pidfile = Some(home.join("run").join(format!("{}.pgid", m.name)));
+                    configure(&mut sv, &mut policy.cost_mb);
                     Some(Arc::new(sv))
                 }
                 BackendConfig::External { health_url, process, endpoint } => Some(Arc::new(External { health_url: health_url.clone(), process: process.clone(), endpoint: endpoint.clone() })),
@@ -346,6 +387,7 @@ impl ModelsConfig {
                         sv.adopt = true;
                         sv.cwd = cwd.clone();
                         sv.pidfile = Some(home.join("run").join(format!("{}.pgid", m.name)));
+                        configure(&mut sv, &mut policy.cost_mb);
                         sv
                     });
                     Some(Arc::new(Fastqwen { url, keep_layers: *keep_layers, drop: *drop, server }) as Arc<dyn Backend>)
@@ -353,7 +395,7 @@ impl ModelsConfig {
                 BackendConfig::Command { cmd, .. } => Some(Arc::new(Job { program: cmd.first().cloned().unwrap_or_default() })),
             };
             if let Some(b) = backend {
-                s.register(&m.name, &m.kind, m.policy.clone(), b);
+                s.register(&m.name, &m.kind, policy, b);
             }
         }
         s
@@ -376,6 +418,18 @@ pub fn fill(cmd: &[String], vars: &[(&str, String)]) -> Vec<String> {
 #[cfg(test)]
 mod install_tests {
     use super::*;
+
+    #[test]
+    fn automatic_budget_preserves_the_reserve_and_fits_streaming_on_a_16_gib_mac() {
+        let qwen = managed_fastqwen(Path::new("/bin/fastqwen"), Path::new("weights"), "http://localhost:9");
+        let mut cfg = ModelsConfig { budget_gb: None, reserve_gb: 4.0, models: vec![qwen] };
+        let gib = 1024 * MB;
+        for (ram, budget) in [(8, 4), (16, 10), (32, 20), (48, 36), (64, 52)] {
+            assert_eq!(cfg.budget_for(ram * gib), budget * gib);
+        }
+        cfg.budget_gb = Some(3.0);
+        assert_eq!(cfg.budget_for(16 * gib), 3 * gib);
+    }
 
     #[test]
     fn an_installed_fastqwen_becomes_a_managed_model() {
