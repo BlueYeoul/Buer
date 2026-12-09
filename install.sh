@@ -4,10 +4,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/BlueYeoul/Buer/main/install.sh | zsh
 #   ./install.sh                 from a checkout (builds from source) or an unpacked release
 #
+# By default it also downloads the weights Buer runs on (asking first in a terminal):
+# Qwen4-35B-A3B-FP8 (57 GB), LFM3-VL-2B and d1-2B (7 GB, converted to 12 GB of Core AI bundles)
+# and the voice models (3 GB). Downloads resume where they stopped.
+#
 # Options:
-#   --models        also download the weights: Qwen4-35B-A3B-FP8 (57 GB), LFM3-VL-2B and d1-2B
-#                   (7 GB, converted to 12 GB of Core AI bundles), voice models (3 GB)
+#   --no-models     do not download weights (install.sh again later fetches them)
 #   --image-models  also download Qwen-Image 2.1 for images and image editing (31 GB)
+#   --yes           do not ask before downloading
 #   --from-source   build even when a prebuilt release is available
 #   --no-llm        skip the LLM engine (fastqwen)
 #   --no-lfm        skip lfm (LFM3-VL and d1: the screen model, used by `buer discord setup`)
@@ -26,16 +30,18 @@ bin=${BUER_BIN:-$HOME/.local/bin}
 app=${BUER_APP:-$HOME/Applications/Buer.app}
 src_dir=${BUER_SRC:-$HOME/.buer/src}
 agents=${BUER_LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}
-from_source=0 service=1 models=0 image_models=0 llm=1 lfm=1
+from_source=0 service=1 models=1 image_models=0 llm=1 lfm=1 yes=0
 for a in "$@"; do
   case $a in
     --from-source) from_source=1 ;;
     --no-service) service=0 ;;
     --models) models=1 ;;
+    --no-models) models=0 ;;
+    -y|--yes) yes=1 ;;
     --image-models) image_models=1 ;;
     --no-llm) llm=0 ;;
     --no-lfm) lfm=0 ;;
-    -h|--help) sed -n '2,23p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -77,14 +83,37 @@ need_rust() {
 
 # Clone or update a repository of the same owner (gh when signed in: works while it is private).
 get_repo() {  # get_repo OWNER/NAME BRANCH DIR
+  mkdir -p "${3:h}"
   if [[ -d $3/.git ]]; then
-    git -C "$3" fetch --quiet origin "$2" && git -C "$3" checkout --quiet "$2" && git -C "$3" merge --ff-only --quiet "origin/$2"
-    git -C "$3" submodule update --init --recursive --quiet
+    git -C "$3" fetch --quiet origin "$2" && git -C "$3" checkout --quiet "$2" && git -C "$3" merge --ff-only --quiet "origin/$2" \
+      && git -C "$3" submodule update --init --recursive --quiet
   elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
     gh repo clone "$1" "$3" -- --quiet --branch "$2" --recurse-submodules
   else
-    git clone --quiet --branch "$2" --recurse-submodules "https://github.com/$1.git" "$3"
+    GIT_TERMINAL_PROMPT=0 git clone --quiet --branch "$2" --recurse-submodules "https://github.com/$1.git" "$3"
   fi
+}
+deps=${BUER_DEPS:-$HOME/.buer/deps}
+
+# The newest commit of a branch on GitHub (no clone needed).
+remote_head() { GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/$1.git" "refs/heads/$2" 2>/dev/null | cut -c1-40; }
+
+# Ask before a big download; yes without a terminal (curl | zsh still has /dev/tty) or with --yes.
+confirm() {
+  (( yes )) && return 0
+  [[ -r /dev/tty ]] || return 0
+  local a
+  print -Pn "%F{cyan}==>%f $* [Y/n] " >/dev/tty
+  read -r a </dev/tty || return 0
+  [[ $a != [Nn]* ]]
+}
+
+# The Hugging Face CLI, from Homebrew when it is missing.
+need_hf() {
+  command -v hf >/dev/null && return 0
+  command -v brew >/dev/null || return 1
+  say "Installing the Hugging Face CLI (Homebrew)"
+  brew install --quiet hf >/dev/null 2>&1 && command -v hf >/dev/null
 }
 
 # Free space (GB) on the volume that holds $1 (or its nearest existing parent).
@@ -105,7 +134,13 @@ fetch_release() {
   else
     curl -fsSL -o "$tmp/$asset" "https://github.com/$REPO/releases/latest/download/$asset" 2>/dev/null || return 1
   fi
-  tar -xzf "$tmp/$asset" -C "$tmp" && [[ -f "$tmp/buer-macos-arm64/bin/buer" ]]
+  tar -xzf "$tmp/$asset" -C "$tmp" && [[ -f "$tmp/buer-macos-arm64/bin/buer" ]] || return 1
+  # Only a release built from the current main: an older one would install older code.
+  local head; head=$(remote_head "$REPO" main)
+  if [[ -n $head && "$(cat "$tmp/buer-macos-arm64/COMMIT" 2>/dev/null)" != "$head" ]]; then
+    say "The prebuilt release is older than main: building from source instead"
+    return 1
+  fi
 }
 
 if [[ -z $stage && -z $root ]]; then
@@ -171,22 +206,43 @@ rm -f "$bin/buer-mac"
 ln -s "$app/Contents/MacOS/buer-mac" "$bin/buer-mac"
 say "Installed $("$bin/buer" --version) into $bin"
 
-(( models || image_models )) && ! command -v hf >/dev/null && die "--models needs the Hugging Face CLI: brew install hf"
+# ---------------------------------------------------------------- what to download
+fq_model=""
+for d in "${FASTQWEN_MODEL:-}" "$HOME/.buer/models/Qwen4-35B-A3B-FP8" "$HOME/Models/Qwen4-35B-A3B-FP8"; do
+  [[ -n $d && -f $d/config.json ]] && { fq_model=$d; break; }
+done
+lfm_src=${BUER_LFM_SRC:-$deps/lfm-harness}
+lfm_have() { command -v lfm >/dev/null || [[ -x $bin/lfm ]]; }
+voice_have() {
+  { [[ -d $HOME/.buer/models/supertonic-3/onnx ]] || [[ -n $root && -d $root/models/supertonic-3/onnx ]]; } \
+    && [[ -d ${HF_HOME:-$HOME/.cache/huggingface}/hub/models--openai--whisper-large-v3-turbo/snapshots ]]
+}
+if (( models )); then
+  want=() gb=0
+  (( llm )) && [[ -z $fq_model ]] && { want+=("Qwen4-35B-A3B-FP8 57 GB"); (( gb += 57 )); }
+  (( lfm )) && ! lfm_have && { want+=("LFM3-VL-2B + d1-2B 7 GB"); (( gb += 7 )); }
+  voice_have || { want+=("voice models 3 GB"); (( gb += 3 )); }
+  if (( ${#want} )); then
+    if confirm "Download the model weights now: ${(j:, :)want} (about $gb GB in all)?"; then
+      :
+    else
+      models=0
+      later "model weights: run install.sh again when you want them (${(j:, :)want})"
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------- the LLM engine (fastqwen)
 # Qwen4-35B-A3B-FP8 on Metal. The model scheduler (buer daemon) starts it with
 # ~/.buer/bin/fastqwen, releases its deepest layers when memory is short, and restarts it if
 # it crashes. BUER_FASTQWEN_SRC builds an existing checkout instead of cloning.
 fq_bin=$HOME/.buer/bin/fastqwen
-fq_model=""
-for d in "${FASTQWEN_MODEL:-}" "$HOME/.buer/models/Qwen4-35B-A3B-FP8" "$HOME/Models/Qwen4-35B-A3B-FP8"; do
-  [[ -n $d && -f $d/config.json ]] && { fq_model=$d; break; }
-done
 if (( llm )); then
-  fq_src=${BUER_FASTQWEN_SRC:-$HOME/.buer/src/fastqwen}
+  fq_src=${BUER_FASTQWEN_SRC:-$deps/fastqwen}
   if [[ -z ${BUER_FASTQWEN_SRC:-} ]]; then
     say "Getting fastqwen into $fq_src"
-    get_repo "${BUER_FASTQWEN_REPO:-BlueYeoul/fastqwen}" "${BUER_FASTQWEN_BRANCH:-partial-unload}" "$fq_src"
+    get_repo "${BUER_FASTQWEN_REPO:-BlueYeoul/fastqwen}" "${BUER_FASTQWEN_BRANCH:-partial-unload}" "$fq_src" \
+      || die "could not get fastqwen from GitHub (check the network and run install.sh again)"
   fi
   if ! command -v cmake >/dev/null && command -v brew >/dev/null; then
     say "Installing CMake (Homebrew), needed to build fastqwen"
@@ -198,7 +254,7 @@ if (( llm )); then
     xcode-select -p >/dev/null 2>&1 || die "the Xcode command line tools are needed: run  xcode-select --install  and try again"
     need_rust
     say "Building fastqwen"
-    fq_build=$HOME/.buer/src/fastqwen-build
+    fq_build=$deps/fastqwen-build
     mkdir -p "$fq_build"
     { cmake -S "$fq_src/cpp" -B "$fq_build" -DCMAKE_BUILD_TYPE=Release && cmake --build "$fq_build" -j "$(sysctl -n hw.ncpu)"; } >"$fq_build/build.log" 2>&1 \
       || { tail -30 "$fq_build/build.log" >&2; die "building fastqwen failed (log: $fq_build/build.log)"; }
@@ -215,16 +271,19 @@ if (( llm )); then
     fq_model=$HOME/.buer/models/Qwen4-35B-A3B-FP8
     need_space 60 "$fq_model" "Qwen4-35B-A3B-FP8"
     say "Downloading Qwen4-35B-A3B-FP8 (57 GB, resumable) into $fq_model"
-    JOBS=8 "$fq_src/scripts/download.sh" "$fq_model" | grep -E "^FAIL" || true
+    JOBS=8 "$fq_src/scripts/download.sh" "$fq_model" | grep --line-buffered -E "^(done|FAIL)" || true
     # Complete only when every file of the weight index is there.
     python3 -I -c 'import json,os,sys; d=sys.argv[1]; m=json.load(open(os.path.join(d,"model.safetensors.index.json")))["weight_map"]; sys.exit(any(not os.path.exists(os.path.join(d,f)) for f in set(m.values())))' "$fq_model" \
-      || die "the Qwen download is incomplete: run install.sh --models again (it resumes)"
+      || die "the Qwen download is incomplete: run install.sh again (it resumes)"
   fi
   if [[ -z $fq_model ]]; then
-    later "Qwen4-35B-A3B-FP8 weights: run install.sh --models (57 GB), or set FASTQWEN_MODEL to a copy you have"
+    (( models )) || later "Qwen4-35B-A3B-FP8 weights: run install.sh again (57 GB), or set FASTQWEN_MODEL to a copy you have"
   elif [[ -x $fq_bin && -f $HOME/.buer/models.json ]]; then
     # An existing setup: let the scheduler start (and restart) this fastqwen.
-    "$bin/buer" models manage qwen >/dev/null 2>&1 && say "qwen is now started by Buer's model scheduler" || true
+    if FASTQWEN_MODEL=$fq_model "$bin/buer" models manage qwen >/dev/null 2>&1; then
+      say "qwen is now started by Buer's model scheduler"
+      changed=1   # the running scheduler must read models.json again
+    fi
   fi
 fi
 
@@ -233,41 +292,54 @@ fi
 # Buer uses it for screen questions and for `buer discord setup`. It needs macOS 27, the
 # macOS 27 SDK and uv; the weights are converted to Core AI bundles on this Mac.
 if (( lfm )); then
-  if command -v lfm >/dev/null || [[ -x $bin/lfm ]]; then
+  if lfm_have; then
     say "lfm is installed ($(command -v lfm || echo $bin/lfm))"
   elif (( major < 27 )) || [[ "$(xcrun --sdk macosx --show-sdk-version 2>/dev/null | cut -d. -f1)" -lt 27 ]]; then
     later "lfm (LFM3-VL + d1) needs macOS 27 and Xcode 27"
-  elif ! command -v uv >/dev/null; then
+  elif ! command -v uv >/dev/null && ! { command -v brew >/dev/null && say "Installing uv (Homebrew), needed to convert the lfm models" && brew install --quiet uv >/dev/null 2>&1; }; then
     later "lfm needs uv (https://docs.astral.sh/uv/) to convert its models: install it and run install.sh again"
   else
-    lfm_src=${BUER_LFM_SRC:-$HOME/.buer/src/lfm-harness}
-    [[ -n ${BUER_LFM_SRC:-} ]] || { say "Getting lfm into $lfm_src"; get_repo "${BUER_LFM_REPO:-BlueYeoul/lfm-harness}" main "$lfm_src"; }
+    got=1
+    if [[ -z ${BUER_LFM_SRC:-} ]]; then
+      say "Getting lfm into $lfm_src"
+      get_repo "${BUER_LFM_REPO:-BlueYeoul/lfm-harness}" main "$lfm_src" || got=0
+    fi
     vl=$lfm_src/packages/LFM3-VL-2B-CoreAI-8bit d1=$lfm_src/packages/d1-2B-CoreAI-8bit
-    if [[ ! -f $vl/metadata.json || ! -f $d1/metadata.json ]]; then
+    if (( ! got )); then
+      later "lfm: could not get BlueYeoul/lfm-harness (a private repository: sign in with  gh auth login  and run install.sh again)"
+    elif [[ ! -f $vl/metadata.json || ! -f $d1/metadata.json ]] && (( models )) && ! need_hf; then
+      later "lfm models need the Hugging Face CLI (https://huggingface.co/docs/huggingface_hub/guides/cli): install it and run install.sh again"
+    elif [[ ! -f $vl/metadata.json || ! -f $d1/metadata.json ]]; then
       if (( models )); then
         need_space 25 "$lfm_src" "LFM3-VL-2B and d1-2B"
         say "Downloading LFM3-VL-2B and d1-2B (7 GB) and converting them for Core AI (takes a while)"
         (cd "$lfm_src" && ./scripts/download-models.sh >/dev/null && ./scripts/build-models.sh)
       fi
     fi
-    if [[ -f $vl/metadata.json && -f $d1/metadata.json ]]; then
+    if (( got )) && [[ -f $vl/metadata.json && -f $d1/metadata.json ]]; then
       say "Building lfm"
       (cd "$lfm_src" && ./lfm-swift/build-window-app.sh >/dev/null)
       ln -sfn "$lfm_src/lfm-swift/bin/lfm" "$bin/lfm"
       say "Installed lfm into $bin"
-    else
-      later "lfm models (LFM3-VL-2B, d1-2B): run install.sh --models"
+    elif (( got && ! models )); then
+      later "lfm models (LFM3-VL-2B, d1-2B, 7 GB): run install.sh again"
     fi
   fi
 fi
 
 # ---------------------------------------------------------------- voice and image models
-if (( models )); then
-  say "Downloading voice models (3 GB)"
-  hf download Supertone/supertonic-3 --local-dir "$HOME/.buer/models/supertonic-3" >/dev/null
-  hf download openai/whisper-large-v3-turbo >/dev/null
+if (( models )) && ! voice_have; then
+  if need_hf; then
+    say "Downloading voice models (3 GB)"
+    hf download Supertone/supertonic-3 --local-dir "$HOME/.buer/models/supertonic-3" >/dev/null
+    hf download openai/whisper-large-v3-turbo >/dev/null
+  else
+    later "voice models need the Hugging Face CLI: install it and run install.sh again"
+  fi
 fi
-if (( image_models )); then
+if (( image_models )) && ! need_hf; then
+  later "Qwen-Image 2.1 needs the Hugging Face CLI: install it and run install.sh --image-models again"
+elif (( image_models )); then
   need_space 35 "${HF_HOME:-$HOME/.cache/huggingface}" "Qwen-Image 2.1"
   say "Downloading Qwen-Image 2.1 (31 GB, resumable)"
   hf download Qwen/Qwen-Image-2.1 >/dev/null

@@ -25,12 +25,17 @@ for b in buer buer-image; do
 done
 cp swift/BuerMac/Info.plist install.sh README.md "$out/"
 echo "$version" > "$out/VERSION"
+# install.sh uses a release only when this is main's newest commit.
+git rev-parse HEAD > "$out/COMMIT"
 COPYFILE_DISABLE=1 tar -czf "$work/buer-macos-arm64.tar.gz" -C "$work" buer-macos-arm64
 cp "$work/buer-macos-arm64.tar.gz" dist/
 shasum -a 256 dist/buer-macos-arm64.tar.gz | tee dist/buer-macos-arm64.tar.gz.sha256
 echo "built dist/buer-macos-arm64.tar.gz (buer $version, $(du -h dist/buer-macos-arm64.tar.gz | cut -f1))"
 
 if [[ ${1:-} == --publish ]]; then
+  [[ -z $(git status --porcelain) ]] || { echo "commit first: the release must match a pushed commit" >&2; exit 1; }
+  git fetch --quiet origin main
+  [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] || { echo "push first: HEAD is not origin/main" >&2; exit 1; }
   tag=v$version
   repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
   if gh release view "$tag" >/dev/null 2>&1; then

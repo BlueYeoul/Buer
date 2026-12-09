@@ -37,34 +37,36 @@ While the repository is private, fetch the script through the GitHub CLI instead
 gh api repos/BlueYeoul/Buer/contents/install.sh -H "Accept: application/vnd.github.raw" | zsh
 ```
 
-From a checkout, run `./install.sh`. Everything, weights included, in one go:
-
-```bash
-./install.sh --models                 # add --image-models for Qwen-Image 2.1 (31 GB)
-```
+From a checkout, run `./install.sh`. It installs everything and downloads the weights Buer
+runs on: Qwen4-35B-A3B-FP8 (57 GB), LFM3-VL-2B + d1-2B (7 GB) and the voice models (3 GB). In a
+terminal it shows what it will download and asks first. `--no-models` skips the downloads,
+`--yes` does not ask, and `--image-models` adds Qwen-Image 2.1 (31 GB). Downloads resume where
+they stopped, so running it again finishes an interrupted install.
 
 What the installer does:
 
-- **Binaries:** it uses the prebuilt release (`buer-macos-arm64.tar.gz`) when there is one.
-  Otherwise it builds from source and installs Rust with rustup if it is missing. Building
+- **Binaries:** it uses the prebuilt release (`buer-macos-arm64.tar.gz`) when it was built
+  from main's newest commit (the release records its commit). Otherwise it builds from source and installs Rust with rustup if it is missing. Building
   needs the Xcode command line tools.
 - **Placement:** `buer` goes in `~/.local/bin` and the macOS helper in
   `~/Applications/Buer.app`.
 - **LLM engine:** fastqwen (the `partial-unload` branch) is built into `~/.buer/bin/fastqwen`.
   CMake comes from Homebrew if it is missing. The model scheduler starts it, and restarts it
-  if it crashes. `--models` downloads Qwen4-35B-A3B-FP8 (57 GB, resumable) into
+  if it crashes. Its source is in `~/.buer/deps/`. Qwen4-35B-A3B-FP8 goes into
   `~/.buer/models/` unless a copy is found (`$FASTQWEN_MODEL`, `~/Models/`). `--no-llm`
   skips it.
 - **Screen model:** lfm (LFM3-VL-2B + d1-2B, from lfm-harness) goes in `~/.local/bin/lfm`. It
-  needs macOS 27, Xcode 27 and uv. `--models` downloads both models (7 GB) and converts them
-  to Core AI bundles on this Mac. `buer discord setup` uses it. `--no-lfm` skips it.
+  needs macOS 27 and Xcode 27. uv and the Hugging Face CLI come from Homebrew if they are
+  missing. Both models (7 GB) are converted to Core AI bundles on this Mac. lfm-harness is a
+  private repository for now, so sign in first (`gh auth login`); otherwise the installer
+  skips lfm and says so. `buer discord setup` uses it. `--no-lfm` skips it.
 - **Space and leftovers:** each download checks the free space first. Anything the installer
   could not do is listed at the end with the command that finishes it.
 - **Start at login:** `buer service install` keeps `buer daemon` (scheduled jobs, and the
   model scheduler that loads Qwen) and the Discord bot running across reboots and crashes.
   Add `--no-service` to skip it.
-- **Voice models:** `--models` also downloads the Supertonic-3 TTS and Whisper STT weights. Without
-  it, put Supertonic-3 in `~/.buer/models/supertonic-3`; Whisper comes from the Hugging Face
+- **Voice models:** the Supertonic-3 TTS and Whisper STT weights are downloaded too. With
+  `--no-models`, put Supertonic-3 in `~/.buer/models/supertonic-3`; Whisper comes from the Hugging Face
   cache (`openai/whisper-large-v3-turbo`).
 - **Re-running** updates in place. An unchanged reinstall leaves the running service and the
   macOS permissions alone.
