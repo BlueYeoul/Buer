@@ -24,7 +24,7 @@ rsync -ac --delete --exclude=target "$tmp/" "$build/source/"
 cmake -S "$build/source/cpp" -B "$build/cmake" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build/cmake" --target fastqwen -j "$(sysctl -n hw.ncpu)"
 help=$("$build/cmake/fastqwen" --help)
-[[ $help == *'--bits 4|6'* && $help == *'--pin-weights'* ]] || {
-  print -u2 "FastQwen must support expert quantization and partial weight unloading"
+[[ $help == *'--bits 4|6'* && $help == *'--pin-weights'* && $help == *'--lora DIR'* ]] || {
+  print -u2 "FastQwen must support expert quantization, partial weight unloading and LoRA adapters"
   exit 1
 }

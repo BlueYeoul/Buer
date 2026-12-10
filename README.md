@@ -50,7 +50,7 @@ What the installer does:
   needs the Xcode command line tools.
 - **Placement:** `buer` goes in `~/.local/bin` and the macOS helper in
   `~/Applications/Buer.app`.
-- **LLM engine:** fastqwen (the pinned `partial-unload` revision with Buer’s bundled expert-quantization patch) is built into `~/.buer/bin/fastqwen`.
+- **LLM engine:** fastqwen (a pinned `main` revision: partial unload, Q4/Q6 experts, the multilingual output head and LoRA adapters) is built into `~/.buer/bin/fastqwen`. Buer starts it with `--lm-head-fix`, and with `--lora ~/.buer/adapters/qwen` when that folder holds an adapter set (`adapter.json` + `.npy` factors, see fastqwen's README).
   CMake comes from Homebrew if it is missing. The model scheduler starts it, and restarts it
   if it crashes. Its source is in `~/.buer/deps/`. Qwen4-35B-A3B-FP8 goes into
   `~/.buer/models/` unless a copy is found (`$FASTQWEN_MODEL`, `~/Models/`). `--no-llm`
