@@ -241,7 +241,7 @@ if (( llm )); then
   fq_src=${BUER_FASTQWEN_SRC:-$deps/fastqwen}
   if [[ -z ${BUER_FASTQWEN_SRC:-} ]]; then
     say "Getting fastqwen into $fq_src"
-    get_repo "${BUER_FASTQWEN_REPO:-BlueYeoul/fastqwen}" "${BUER_FASTQWEN_BRANCH:-partial-unload}" "$fq_src" \
+    get_repo "${BUER_FASTQWEN_REPO:-BlueYeoul/fastqwen}" "${BUER_FASTQWEN_BRANCH:-main}" "$fq_src" \
       || die "could not get fastqwen from GitHub (check the network and run install.sh again)"
   fi
   if ! command -v cmake >/dev/null && command -v brew >/dev/null; then
@@ -256,9 +256,10 @@ if (( llm )); then
     say "Building fastqwen"
     fq_build=$deps/fastqwen-build-q6
     fq_revision=""
-    # This is the public partial-unload revision the bundled Q6 patch is based on.
+    # The public main revision Buer is tested with: partial unload, Q4/Q6 experts, the multilingual head and LoRA
+    # adapters (the bundled Q6 patch is only applied to older sources that lack weight_variants.cpp).
     if [[ -z ${BUER_FASTQWEN_SRC:-}${BUER_FASTQWEN_BRANCH:-}${BUER_FASTQWEN_REPO:-} ]]; then
-      fq_revision=5ca84970f34c3a5ade97e1e9c2850787a8bfd3b2
+      fq_revision=92974e113e2a3b0c9d75355ada0eb7e1c58a9ec7
     fi
     mkdir -p "$fq_build"
     zsh "${root:-$stage}/scripts/build-fastqwen.sh" "$fq_src" "$fq_build" "$fq_revision" >"$fq_build/build.log" 2>&1 \

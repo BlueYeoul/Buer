@@ -172,10 +172,16 @@ pub fn fastqwen_install(home: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// The managed qwen entry: modeld starts fastqwen, releases its deepest layers when memory
-/// is short, stops it only if that is not enough, and restarts it if it crashes.
+/// is short, stops it only if that is not enough, and restarts it if it crashes. It runs with
+/// the multilingual output head (`--lm-head-fix`) and, when `<buer home>/adapters/qwen` holds
+/// an adapter set (adapter.json), with that LoRA (`--lora`).
 pub fn managed_fastqwen(bin: &Path, model: &Path, base: &str) -> ModelEntry {
     let url = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
     let port = url.rsplit(':').next().filter(|p| p.chars().all(|c| c.is_ascii_digit())).unwrap_or("23546").to_string();
+    let mut cmd = vec![bin.display().to_string(), "serve".into(), "-m".into(), model.display().to_string(), "--draft".into(), "mtp".into(), "--port".into(), port, "--pin-weights".into(), "--lm-head-fix".into()];
+    if let Some(adapter) = bin.parent().and_then(Path::parent).map(|home| home.join("adapters/qwen")).filter(|d| d.join("adapter.json").is_file()) {
+        cmd.extend(["--lora".into(), adapter.display().to_string()]);
+    }
     ModelEntry {
         name: "qwen".into(),
         kind: "llm".into(),
@@ -186,7 +192,7 @@ pub fn managed_fastqwen(bin: &Path, model: &Path, base: &str) -> ModelEntry {
             url,
             keep_layers: default_keep(),
             drop: false,
-            cmd: Some(vec![bin.display().to_string(), "serve".into(), "-m".into(), model.display().to_string(), "--draft".into(), "mtp".into(), "--port".into(), port, "--pin-weights".into()]),
+            cmd: Some(cmd),
             cwd: None,
         },
     }
@@ -450,6 +456,18 @@ mod install_tests {
                 assert_eq!(cmd[0], home.join("bin/fastqwen").display().to_string());
                 assert!(cmd.windows(2).any(|w| w[0] == "-m" && w[1] == model.display().to_string()));
                 assert!(cmd.windows(2).any(|w| w[0] == "--port" && w[1] == "9"));
+                assert!(cmd.contains(&"--lm-head-fix".to_string()));
+                assert!(!cmd.contains(&"--lora".to_string()), "no adapter installed");
+            }
+            b => panic!("expected a managed fastqwen, got {b:?}"),
+        }
+        // an adapter set in <home>/adapters/qwen is applied
+        std::fs::create_dir_all(home.join("adapters/qwen")).unwrap();
+        std::fs::write(home.join("adapters/qwen/adapter.json"), "{}").unwrap();
+        let c = ModelsConfig::defaults_in(base, Some(&home));
+        match &c.models[0].backend {
+            BackendConfig::Fastqwen { cmd: Some(cmd), .. } => {
+                assert!(cmd.windows(2).any(|w| w[0] == "--lora" && w[1] == home.join("adapters/qwen").display().to_string()));
             }
             b => panic!("expected a managed fastqwen, got {b:?}"),
         }
